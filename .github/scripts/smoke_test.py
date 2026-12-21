@@ -834,6 +834,20 @@ def stress_once(report, s, app, dest, percent, external):
         # 卡住了：先取证（调用栈），再看它多久能自己恢复；这时不去发会被卡住的请求
         s["facts"]["主线程调用栈"] = thread_stacks(app.proc.pid, dest, "stacks-app.txt") or "这台机器上没有调试器"
         s["facts"]["WebView2 主进程调用栈"] = thread_stacks(webview_browser_pid(app.proc.pid), dest, "stacks-webview2.txt") or "未取到"
+        # 卡住期间用户会遇到什么：再双击一次 exe，设置窗口出不出来
+        again = subprocess.Popen([app.exe])
+        seen = False
+        for _ in range(30):
+            sw = window_info(SETTINGS_TITLE)
+            if sw and sw["visible"]:
+                seen = True
+                break
+            time.sleep(0.5)
+        s["facts"]["卡住期间再次启动 exe：设置窗口是否出现（15 秒内）"] = seen
+        s["facts"]["卡住期间再次启动的那个进程是否自己退出了"] = again.poll() is not None
+        if again.poll() is None:
+            again.kill()
+        grab().save(dest / "screen-hung.png")
         recovered = None
         while time.time() - changed_at < 300:
             if responsive(win["hwnd"]):
@@ -900,6 +914,26 @@ def run_scale_stress(report, app, out, profile_id, rounds, external):
         set_scale(start_scale)
 
 
+def run_first_scale(report, app, out, profile_id, external, pre):
+    """一台全新机器上只做一件事：启动 → 等横幅出来 → 第一次把系统缩放切到 150%。
+
+    卡死只出现在登录后的第一次，每台机器只有一次机会，所以要靠多台机器并行来统计。
+    pre 不为空时先切到 pre（如 125），再切 150，用来验证「第一次」这个条件。
+    """
+    if current_mode() != (1920, 1080) and (1920, 1080) in list_modes():
+        set_resolution(1920, 1080)  # 1024x768 下系统不允许 150%
+    start_scale = primary_monitor()["scale_percent"]
+    app.launch(profile_id, "top-right")
+    for n, percent in enumerate(([pre] if pre else []) + [150], start=1):
+        print(f"\n== 全新机器 · 第 {n} 次改系统缩放 → {percent}%", flush=True)
+        s = report.scenario(f"全新机器 · 这台机器上第 {n} 次改系统缩放 → {percent}%")
+        stress_once(report, s, app, out / f"first-{n}-{percent}", percent, external)
+        if s["facts"].get("改缩放后 3 秒主线程是否无响应") and s["facts"].get("卡住后多久恢复（秒；null = 300 秒内没有恢复）") is None:
+            break  # 已经卡死且没恢复，后面的步骤没有意义
+    app.kill()
+    set_scale(start_scale)
+
+
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 def probe_api(profile_id, ua="aoe4-overlay-smoke-test", origin=None):
     """脚本自己请求一次「最近一局」接口，只返回结果概要（状态码 / 错误）。"""
@@ -942,6 +976,10 @@ def main():
                     help="只靠窗口矩形和截图判断横幅有没有画出来，不用程序的诊断导出（用来测没有这个功能的旧版本）")
     ap.add_argument("--scale-stress", type=int, default=0, metavar="N",
                     help="只做一件事：把「切一次分辨率 → 启动 → 运行中把系统缩放改成 150%」重复 N 轮，看程序是否还响应")
+    ap.add_argument("--first-scale", action="store_true",
+                    help="只做一件事：启动后第一次把系统缩放切到 150%，看程序是否还响应（每台全新机器只有一次机会）")
+    ap.add_argument("--pre-scale", type=int, default=0, metavar="PERCENT",
+                    help="配合 --first-scale：先切到这个缩放，再切 150%")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -962,7 +1000,10 @@ def main():
 
     app = App(args.exe, out)
     try:
-        if args.scale_stress > 0:
+        if args.first_scale:
+            env["模式"] = "全新机器上第一次改系统缩放" + (f"（先切 {args.pre_scale}%）" if args.pre_scale else "") + ("（只做外部检查）" if args.external_only else "")
+            run_first_scale(report, app, out, profile_id, args.external_only, args.pre_scale)
+        elif args.scale_stress > 0:
             env["模式"] = f"运行中改缩放压力测试 {args.scale_stress} 轮" + ("（只做外部检查）" if args.external_only else "")
             run_scale_stress(report, app, out, profile_id, args.scale_stress, args.external_only)
         elif args.external_only:

@@ -30,6 +30,10 @@ on:
         description: 压力测试：填轮数（0 = 不做）。只重复「切分辨率 → 启动 → 运行中改系统缩放」，不跑常规冒烟，用来抓偶发的无响应
         type: string
         default: "0"
+      first_scale:
+        description: 多机并行：开一批全新的 windows-2022，每台只做一次「启动 → 第一次把系统缩放切到 150%」，当前分支和 baseline 各一批（必须同时填 baseline）
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -143,6 +147,7 @@ jobs:
           retention-days: 14
 
   baseline-smoke:
+    if: ${{ !inputs.first_scale }}
     needs: baseline-build
     strategy:
       fail-fast: false
@@ -181,5 +186,48 @@ jobs:
         if: always()
         with:
           name: baseline-smoke-${{ matrix.os }}
+          path: smoke-out
+          retention-days: 14
+
+  # 「登录后第一次把缩放切到 150%」这件事每台机器只有一次机会，所以用矩阵开一批全新机器并行做，
+  # 当前分支和 baseline 各一批，统计各自卡死了几台。7、8 号机先切 125% 再切 150%，用来验证「第一次」这个条件。
+  first-scale:
+    if: ${{ inputs.first_scale && inputs.baseline != '' }}
+    needs: [build, baseline-build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
+        target: [branch, baseline]
+        include:
+          - { os: windows-2025, machine: 1, target: branch }
+          - { os: windows-2025, machine: 1, target: baseline }
+    name: first-scale (${{ matrix.os }}, ${{ matrix.target }}, ${{ matrix.machine }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.target == 'branch' && needs.build.outputs.name || 'baseline-exe' }}
+          path: app
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check pillow
+
+      - name: First scale change
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out --first-scale ${{ matrix.target == 'baseline' && '--external-only' || '' }} ${{ matrix.machine >= 7 && '--pre-scale 125' || '' }}
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: first-scale-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.machine }}
           path: smoke-out
           retention-days: 14
