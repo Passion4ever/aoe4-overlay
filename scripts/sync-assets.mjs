@@ -1,9 +1,14 @@
 // 半自动维护素材 / 文明数据：跟踪上游 aoe4world/overlay
 //
-// 做三件事：
+// 做四件事：
 //   1. 同步 flags / badges 图片：对比上游目录，缺啥下啥（文件名与上游一字不差）
 //   2. 检测新文明：上游 query.ts 的 CIVILIZATIONS 表里有、而本地 data.js 没有的 → 报警
-//   3. 半自动补 data.js：把新文明的 color / flag 自动填好写进 data.js，cn 中文名留空等你补
+//   3. 半自动补 data.js：把新文明的 color / flag / en(英文名) 自动填好写进 data.js，cn 中文名留空等你补
+//      （cn 为空时横幅显示 en，所以不补也能看，只是英文）
+//   4. 检测新地图：aoe4world 地图表里有、而 MAP_CN 没有的 → 以空字符串占位写进 data.js 等你翻译
+//      （空翻译时横幅显示英文原名）
+//
+// 每周由 .github/workflows/sync-check.yml 自动跑一次，有变化就开 PR。
 //
 // 用法：
 //   node scripts/sync-assets.mjs          下载缺失图片 + 把新文明写入 data.js（cn 留空）
@@ -68,18 +73,45 @@ async function fetchUpstreamCivs() {
   const civs = {};
   // 形如:  abbasid_dynasty: { name: "...", color: "#5D6063", flag: FLAGS.abbasid_dynasty },
   // （上游的 flag 名现在与文明 slug 一致，本地 flags 文件名和 data.js 的 flag 字段也跟着用 slug）
-  const re = /(\w+):\s*\{[^}]*?color:\s*"(#[0-9A-Fa-f]+)"[^}]*?flag:\s*FLAGS\.(\w+)/g;
+  const re = /(\w+):\s*\{([^}]*?)\}/g;
   let m;
-  while ((m = re.exec(block[1]))) civs[m[1]] = { color: m[2], flag: m[3] };
+  while ((m = re.exec(block[1]))) {
+    const body = m[2];
+    const color = body.match(/color:\s*"(#[0-9A-Fa-f]+)"/);
+    const flag = body.match(/flag:\s*FLAGS\.(\w+)/);
+    const name = body.match(/name:\s*"([^"]*)"/);
+    if (!color || !flag) continue; // 不像文明条目，跳过
+    civs[m[1]] = { color: color[1], flag: flag[1], en: name ? name[1] : "" };
+  }
+  if (!Object.keys(civs).length) throw new Error("上游 CIVILIZATIONS 表解析出 0 个文明，上游写法可能变了");
   return civs;
 }
 
-// ---- 2. 读本地 data.js 的 CIVS ----
+// ---- 2. 读 / 写本地 data.js 的 CIVS 与 MAP_CN ----
+const CIVS_RE = /window\.CIVS=(\{[\s\S]*?\});/;
+const MAPS_RE = /window\.MAP_CN=(\{[\s\S]*?\});/;
+
 async function readLocalData() {
   const text = await readFile(DATA_JS, "utf8");
-  const m = text.match(/window\.CIVS=(\{[\s\S]*?\});/);
-  if (!m) throw new Error("data.js 里没找到 window.CIVS={...};");
-  return { text, civs: JSON.parse(m[1]) };
+  const c = text.match(CIVS_RE);
+  if (!c) throw new Error("data.js 里没找到 window.CIVS={...};");
+  const m = text.match(MAPS_RE);
+  if (!m) throw new Error("data.js 里没找到 window.MAP_CN={...};");
+  return { text, civs: JSON.parse(c[1]), maps: JSON.parse(m[1]) };
+}
+
+// 只替换对应的那一段，其余内容与注释原样保留（用函数替换，避免 JSON 里的 $ 被当成占位符）
+const putCivs = (text, civs) => text.replace(CIVS_RE, () => "window.CIVS=" + JSON.stringify(civs) + ";");
+const putMaps = (text, maps) => text.replace(MAPS_RE, () => "window.MAP_CN=" + JSON.stringify(maps) + ";");
+
+// ---- 3. aoe4world 地图表 -> 去重后的基础图名 ----
+// 与前端 index.html 的 mapName() 同一套规则：锦标赛图 "EGC - Basin" / "EGC - Basin (old)" 归到基础名 "Basin"
+const mapBase = (en) => (en || "").replace(/^[A-Za-z]+(:[A-Za-z]+)? - /, "").replace(/\s*\(old\)\s*$/i, "");
+
+async function fetchMapNames() {
+  const list = JSON.parse(await fetchText("https://aoe4world.com/api/v0/maps"));
+  if (!Array.isArray(list) || !list.length) throw new Error("地图接口返回的不是非空数组");
+  return list.map((x) => x.name).filter(Boolean);
 }
 
 // ---- 图片同步 ----
@@ -117,30 +149,66 @@ async function main() {
   // 文明差异
   log("【文明】");
   const upstream = await fetchUpstreamCivs();
-  const { text, civs: local } = await readLocalData();
+  const data = await readLocalData();
+  let text = data.text;
+  const local = data.civs;
   const newSlugs = Object.keys(upstream).filter((s) => !(s in local));
   const goneSlugs = Object.keys(local).filter((s) => !(s in upstream));
 
   if (goneSlugs.length) log(`  ℹ 本地有、上游已无（一般不用动）: ${goneSlugs.join(", ")}`);
 
+  const merged = { ...local };
   if (!newSlugs.length) {
-    log("  ✓ 没有新文明，data.js 文明表已覆盖上游全部\n");
+    log("  ✓ 没有新文明，data.js 文明表已覆盖上游全部");
   } else {
     log(`  ⚠ 发现 ${newSlugs.length} 个新文明：`);
-    const merged = { ...local };
     for (const slug of newSlugs) {
       const u = upstream[slug];
-      merged[slug] = { color: u.color, flag: u.flag, cn: "" }; // cn 留空等人工
-      log(`     ${slug}  (flag=${u.flag}, color=${u.color})  → cn 待填`);
+      merged[slug] = { color: u.color, flag: u.flag, cn: "", en: u.en }; // cn 留空等人工，先显示 en
+      log(`     ${slug}  (${u.en}, flag=${u.flag}, color=${u.color})  → cn 待填`);
     }
-    if (!DRY) {
-      // 只替换 window.CIVS=...; 这一段，MAP_CN 与注释原样保留
-      const compact = "window.CIVS=" + JSON.stringify(merged) + ";";
-      await writeFile(DATA_JS, text.replace(/window\.CIVS=\{[\s\S]*?\};/, compact), "utf8");
-      log(`  ✏ 已写入 data.js（color/flag 已填好）。请补这些文明的 cn 中文名后再发版：`);
-      log(`     ${newSlugs.join("、")}`);
+  }
+  // 已有文明补/更新英文名（上游改名时跟着改）；中文名、颜色、旗帜不动
+  const enFixed = [];
+  for (const slug of Object.keys(local)) {
+    const u = upstream[slug];
+    if (u && u.en && merged[slug].en !== u.en) {
+      merged[slug] = { ...merged[slug], en: u.en };
+      enFixed.push(slug);
     }
-    log("");
+  }
+  if (enFixed.length) log(`  ✏ 补/更新英文名 ${enFixed.length} 个: ${enFixed.join(", ")}`);
+  if (newSlugs.length || enFixed.length) text = putCivs(text, merged);
+  log("");
+
+  // 地图差异（aoe4world 接口挂了不影响其余同步，只跳过这一段）
+  log("【地图】");
+  const maps = { ...data.maps };
+  let newMaps = [];
+  try {
+    const names = await fetchMapNames();
+    const seen = new Set();
+    for (const en of names) {
+      const base = mapBase(en);
+      if (en in maps || base in maps || seen.has(base)) continue;
+      seen.add(base);
+      newMaps.push(base);
+    }
+    if (!newMaps.length) log(`  ✓ 没有新地图（接口共 ${names.length} 条）`);
+    else {
+      log(`  ⚠ 发现 ${newMaps.length} 张没有中文名的地图：`);
+      for (const base of newMaps) { maps[base] = ""; log(`     ${base}  → 中文待填`); }
+      text = putMaps(text, maps);
+    }
+  } catch (e) {
+    newMaps = [];
+    log(`  ⚠ 取不到 aoe4world 地图表，本次跳过地图检测：${e.message}`);
+  }
+  log("");
+
+  if (text !== data.text) {
+    if (DRY) log("  (dry-run：data.js 有待写入的改动，未写)\n");
+    else { await writeFile(DATA_JS, text, "utf8"); log("  ✏ 已写入 data.js\n"); }
   }
 
   // 图片同步（flags 的兜底名取自上游文明表的 flag 字段 + unknown）
@@ -164,9 +232,15 @@ async function main() {
   await syncImages("badges/ingame", join(BADGES_DIR, "ingame"), ".png",
     "src/assets/badges/s3_ingame", badgeStems.map((s) => s + ".png"));
 
+  // 待办汇总：不管是这次新加的还是以前留空的，都列出来
+  const todoCivs = Object.keys(merged).filter((s) => !merged[s].cn);
+  const todoMaps = Object.keys(maps).filter((k) => !maps[k]);
+  log("\n【待人工补中文】");
+  if (!todoCivs.length && !todoMaps.length) log("  ✓ 没有");
+  if (todoCivs.length) log(`  文明 ${todoCivs.length} 个（现显示英文名）: ${todoCivs.map((s) => `${s}=${merged[s].en || s}`).join("、")}`);
+  if (todoMaps.length) log(`  地图 ${todoMaps.length} 张（现显示英文名）: ${todoMaps.join("、")}`);
+
   log("\n完成。" + (DRY ? "（dry-run，未改动任何文件）" : ""));
-  if (newSlugs.length && !DRY)
-    log(`提醒：data.js 里有 ${newSlugs.length} 个文明的 cn 还是空字符串，补上中文名再发版。`);
 }
 
 main().catch((e) => { console.error("出错：", e.message); process.exit(1); });
