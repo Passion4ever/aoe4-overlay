@@ -8,7 +8,10 @@
 //   4. 检测新地图：aoe4world 地图表里有、而 MAP_CN 没有的 → 以空字符串占位写进 data.js 等你翻译
 //      （空翻译时横幅显示英文原名）
 //
-// 每周由 .github/workflows/sync-check.yml 自动跑一次，有变化就开 PR。
+// 每周由 .github/workflows/sync-check.yml 自动跑一次：有变化就直接提交到 main 并发布在线数据，
+// 还缺中文名的条目汇总到一个 Issue 里提醒。
+//
+// 环境变量 SYNC_SUMMARY=<文件路径>：把本次结果写成 JSON（给 CI 用）。
 //
 // 用法：
 //   node scripts/sync-assets.mjs          下载缺失图片 + 把新文明写入 data.js（cn 留空）
@@ -239,6 +242,15 @@ async function main() {
   if (!todoCivs.length && !todoMaps.length) log("  ✓ 没有");
   if (todoCivs.length) log(`  文明 ${todoCivs.length} 个（现显示英文名）: ${todoCivs.map((s) => `${s}=${merged[s].en || s}`).join("、")}`);
   if (todoMaps.length) log(`  地图 ${todoMaps.length} 张（现显示英文名）: ${todoMaps.join("、")}`);
+
+  if (process.env.SYNC_SUMMARY) {
+    await writeFile(process.env.SYNC_SUMMARY, JSON.stringify({
+      newCivs: newSlugs.map((s) => ({ slug: s, en: merged[s].en || s })),
+      newMaps,
+      todoCivs: todoCivs.map((s) => ({ slug: s, en: merged[s].en || s })),
+      todoMaps,
+    }, null, 2), "utf8");
+  }
 
   log("\n完成。" + (DRY ? "（dry-run，未改动任何文件）" : ""));
 }

@@ -1,27 +1,21 @@
 name: Sync check
 
-# 每周自动跑一次 scripts/sync-assets.mjs：上游出了新文明 / 新旗帜 / 新地图，就把改动推到
-# auto/sync-assets 分支并提醒你。旗帜、颜色、英文名都已填好，只差中文名。
+# 每周自动跑一次 scripts/sync-assets.mjs：上游出了新文明 / 新旗帜 / 新地图，就自动提交到 main
+# 并发布在线数据。旗帜、颜色、英文名都自动填好，用户下次打开程序就能看到（中文名没填时显示英文）。
 #
-# 提醒方式：
-#   - 仓库允许 Actions 建 PR 时：直接开 PR。
-#     （Settings → Actions → General → Allow GitHub Actions to create and approve pull requests）
-#   - 不允许时（GitHub 默认）：开一个 Issue，里面有一键建 PR 的链接。
+# 还缺中文名的条目会汇总在一个 Issue 里提醒你。补法：直接在 GitHub 上编辑 main 的 src/data.js，
+# 把空的 "cn":"" 或 "地图名":"" 填上并提交，在线数据会自动重新发布。全部补完后 Issue 自动关闭。
 #
-# 中文名怎么补：在 PR 的 Files changed 里直接编辑 src/data.js，把空的 "cn":"" / "地图名":"" 填上再合并。
-# 不想翻译就直接合并：留空的条目横幅显示英文名，之后不会再重复提醒。
-#
-# 这个流程只改数据、不发版。合并后要让用户拿到，还是照旧改版本号、推 v* 标签。
+# 这个流程不发版：exe 不变，变的只是程序联网读到的数据。
 on:
   schedule:
     - cron: "17 3 * * 1" # 每周一 UTC 03:17 = 北京时间 11:17
   workflow_dispatch:
 
 permissions:
-  contents: write # 推 auto/sync-assets 分支
-  pull-requests: write
+  contents: write # 提交到 main
   issues: write
-  actions: write # 保活：重新启用本 workflow
+  actions: write # 保活 + 触发 Publish data
 
 concurrency:
   group: sync-check
@@ -29,7 +23,6 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  BRANCH: auto/sync-assets
   TITLE: "同步上游：有新文明 / 新素材 / 新地图待处理"
 
 jobs:
@@ -37,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main
 
       # 公开仓库 60 天没有活动，GitHub 会自动停用定时任务。这个仓库经常几个月不动，
       # 所以每次运行都通过 API 把自己重新启用一遍来重置计时。失败不影响后面的同步。
@@ -46,10 +41,18 @@ jobs:
 
       - name: Sync from upstream
         shell: bash
+        env:
+          SYNC_SUMMARY: ${{ runner.temp }}/sync-summary.json
         run: |
           node --version
           node scripts/sync-assets.mjs | tee "$RUNNER_TEMP/sync.log"
 
-      - name: Push branch and notify
+      # 自动入库前的闸门：同步结果必须通过测试，并且能打包成客户端肯收的数据
+      - name: Validate
+        run: |
+          node --test tests/*.test.mjs
+          node scripts/build-data.mjs --check
+
+      - name: Commit, publish and notify
         shell: bash
-        run: bash .github/scripts/sync-notify.sh "$RUNNER_TEMP/sync.log"
+        run: bash .github/scripts/sync-notify.sh "$RUNNER_TEMP/sync.log" "$RUNNER_TEMP/sync-summary.json"

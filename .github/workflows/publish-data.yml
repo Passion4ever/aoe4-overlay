@@ -1,0 +1,47 @@
+name: Publish data
+
+# 把在线数据 data.json 发布到 data 分支（GitHub + Gitee）。
+# 程序启动时从 Gitee 的 data 分支读它（GitHub 作备用），所以改了文明表 / 地图翻译 / 旗帜，
+# 推到 main 之后用户下次打开程序就能看到，不用发新版 exe。
+#
+# 触发：main 上相关文件有变化；或手动；或由 Sync check 在自动提交后调用。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/data.js"
+      - "src/assets/flags/**"
+      - "src/remote-data.js"
+      - "scripts/build-data.mjs"
+      - "tests/**"
+      - ".github/workflows/publish-data.yml"
+      - ".github/scripts/publish-data.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: write # 推 data 分支
+
+concurrency:
+  group: publish-data
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main # 手动或被调用时也始终发布 main 的数据
+
+      - name: Test
+        run: node --test tests/*.test.mjs
+
+      - name: Build data.json
+        run: node scripts/build-data.mjs "$RUNNER_TEMP/data"
+
+      - name: Publish to data branch (GitHub + Gitee)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: bash .github/scripts/publish-data.sh "$RUNNER_TEMP/data/data.json"
