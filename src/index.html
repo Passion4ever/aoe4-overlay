@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <script src="data.js"></script>
+<script src="remote-data.js"></script>
 <style>
   *{margin:0;padding:0;box-sizing:border-box;}
   html,body{height:100%;background:transparent;overflow:hidden;}
@@ -73,10 +74,14 @@
 
 <script>
   const API = (p) => `https://aoe4world.com/api/v0/players/${p}`;
-  const CIVS = window.CIVS || {}, MAP_CN = window.MAP_CN || {};
+  // exe 内置的数据（data.js）是底；在线数据（remote-data.js）校验通过后叠加在上面。
+  const BUNDLED = { civs: window.CIVS || {}, maps: window.MAP_CN || {} };
+  const BUNDLED_FLAGS = new Set(Object.values(BUNDLED.civs).map(c => c.flag)); // exe 里自带的旗帜图
+  let CIVS = BUNDLED.civs, MAP_CN = BUNDLED.maps;
+  let REMOTE_FLAGS = {}; // 新文明的旗帜：在线数据里内嵌的 PNG data URL
   let lastSig = '';
   let lastGame = null; // 最近一局数据，供换徽章风格等纯视觉变更用缓存重绘
-  let civCache = {}; // profile_id -> "甲·乙"（每局重置）
+  let civCache = {}; // profile_id -> 常用文明 slug 数组（每局重置；显示名在绘制时现取，数据更新后自动跟着变）
 
   // 配置由 Rust 在窗口创建时注入（create_overlay 的 initialization_script）
   let cfg = {
@@ -110,7 +115,29 @@
     return cn || en || ''; // 默认中文，未翻译则英文
   }
 
-  function esc(s){ return String(s||'').replace(/[&<>]/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[m])); }
+  // 引号也要转义：玩家名会被放进 title="..." 属性里
+  function esc(s){ return String(s||'').replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
+
+  // 旗帜图：exe 自带的用本地文件；自带里没有的（新文明）用在线数据内嵌的图；都没有就用未知旗
+  function flagSrc(c){
+    if (BUNDLED_FLAGS.has(c.flag)) return `assets/flags/${c.flag}.png`;
+    return REMOTE_FLAGS[c.flag] || 'assets/flags/unknown.png';
+  }
+  const topCivText = (pid) => (civCache[pid] || []).map(civName).join('·');
+
+  function applyRemote(data){
+    const m = RemoteData.merge(BUNDLED, data);
+    CIVS = m.civs; MAP_CN = m.maps; REMOTE_FLAGS = m.flags;
+  }
+  // 拉在线数据：成功就缓存、应用并重绘当前横幅；失败静默（继续用缓存或内置数据）
+  async function refreshData(){
+    try{
+      const data = await RemoteData.fetchRemote();
+      RemoteData.saveCache(localStorage, data);
+      applyRemote(data);
+      paint();
+    }catch(e){ console.warn(e && e.message || e); }
+  }
 
   function playerHTML(p, leaderboard, align){
     const c = civInfo(p.civilization);
@@ -132,9 +159,10 @@
       ? `assets/badges/ingame/${badgeKey}.png`     // 游戏原版
       : `assets/badges/default/${badgeKey}.svg`);  // 默认简约
     const badge = badgeSrc ? `<img class="badge" src="${badgeSrc}" onerror="this.style.display='none'">` : '';
-    const cflag = p.country ? `<img class="cflag" src="assets/country/${String(p.country).toLowerCase()}.svg" onerror="this.style.display='none'">` : '';
+    const country = /^[a-z]{2,8}$/.test(String(p.country||'').toLowerCase()) ? String(p.country).toLowerCase() : '';
+    const cflag = country ? `<img class="cflag" src="assets/country/${country}.svg" onerror="this.style.display='none'">` : '';
     return `<div class="player ${align}">
-      <img class="flag" src="assets/flags/${c.flag}.png" style="outline-color:${c.color}" onerror="this.src='assets/flags/unknown.png'">
+      <img class="flag" src="${esc(flagSrc(c))}" style="outline-color:${esc(c.color)}" onerror="this.onerror=null;this.src='assets/flags/unknown.png'">
       <span class="badge-cell">${badge}</span>
       <div class="pinfo">
         <div class="nameline">${cflag}<span class="c-name ${resultCls}" title="${esc(p.name)}">${esc(p.name)}</span></div>
@@ -142,7 +170,7 @@
           <span class="m-rank">${rankHTML}</span>
           <span class="m-rating">${ratingHTML}</span>
           <span class="m-record">${recordHTML}</span>
-          <span class="m-civs" id="civs-${p.profile_id}">${civCache[p.profile_id]||''}</span>
+          <span class="m-civs" id="civs-${esc(p.profile_id)}">${esc(topCivText(p.profile_id))}</span>
         </div>
       </div>
     </div>`;
@@ -161,15 +189,15 @@
     return { left: myTeam, right: opp };
   }
 
-  // 拉某玩家本赛季最常用的两个文明，"甲·乙"
+  // 拉某玩家本赛季最常用的两个文明，返回 slug 数组
   async function topCivs(pid, lb){
     try{
-      const r = await fetch(API(pid)); if(!r.ok) return '';
+      const r = await fetch(API(pid)); if(!r.ok) return [];
       const d = await r.json();
       const arr = ((d.modes||{})[lb]||{}).civilizations || [];
       const top = arr.slice().sort((a,b)=>b.games_count-a.games_count).slice(0,2);
-      return top.map(c=>civName(c.civilization)).join('·');
-    }catch(e){ return ''; }
+      return top.map(c=>String(c.civilization||''));
+    }catch(e){ return []; }
   }
 
   function fit(){
@@ -212,10 +240,9 @@
       // 异步补常用文明（每位玩家一次请求，填好后再贴合一次）
       const all = [...s.left, ...s.right];
       await Promise.all(all.map(async p=>{
-        const t = await topCivs(p.profile_id, lb);
-        civCache[p.profile_id] = t;
+        civCache[p.profile_id] = await topCivs(p.profile_id, lb);
         const el = document.getElementById('civs-'+p.profile_id);
-        if (el) el.textContent = t;
+        if (el) el.textContent = topCivText(p.profile_id);
       }));
       requestAnimationFrame(fit);
       setTimeout(fit, 250);
@@ -224,8 +251,13 @@
   }
 
   applyCfg();
+  // 先用上次缓存的在线数据（同步、不联网），再去拉最新的；之后每 6 小时刷新一次（程序常驻托盘，可能连开几天）
+  const cachedData = RemoteData.loadCache(localStorage);
+  if (cachedData) applyRemote(cachedData);
   render();
   setInterval(render, 15000);
+  refreshData();
+  setInterval(refreshData, 6 * 60 * 60 * 1000);
 
   // 设置窗口"应用"后，Rust 推送新配置 → 实时更新（横幅不销毁、不消失）
   if (window.__TAURI__ && window.__TAURI__.event){
