@@ -494,6 +494,10 @@ def verify_pixels(report, s, dest, shot, base, win):
         report.check(s, "画出来的范围与窗口客户区吻合", covers and st.get("strong_near_ratio", 0) >= 0.97,
                      f"差异外接矩形 {bb}，客户区 {client_text}，明显差异落在客户区及其外沿 {ring}px 内的比例 {st.get('strong_near_ratio')}")
         s["facts"]["客户区外沿的系统边线（像素数）"] = st.get("ring_pixels")
+        # 一圈 1px 的边线大约是「周长」这么多像素；关掉窗口阴影后应当接近 0
+        perimeter = 2 * (client["width"] + client["height"])
+        report.check(s, "窗口四周没有系统画的边线", st.get("ring_pixels", perimeter) < 0.3 * perimeter,
+                     f'客户区外沿 {ring}px 内的明显差异 {st.get("ring_pixels")} 像素（一圈 1px 边线约 {perimeter} 像素）')
         s["facts"]["更远处的明显差异（像素数，应接近 0）"] = st.get("far_pixels")
 
 

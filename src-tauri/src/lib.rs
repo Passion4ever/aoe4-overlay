@@ -168,6 +168,9 @@ fn create_overlay(app: &AppHandle, cfg: &Config) {
         .position(0.0, 0.0)
         .transparent(true)
         .decorations(false)
+        // 无边框窗口默认带系统阴影，Windows 会贴着窗口画一圈 1px 的边线（Win10 上是一条清楚的灰线）。
+        // 横幅是透明底圆角的，外面套一个矩形线框很难看，关掉。关掉后窗口内外框相等，贴边补偿自动为 0。
+        .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .focused(false)
