@@ -96,7 +96,14 @@
     bar.style.background = `linear-gradient(90deg, rgba(8,8,10,${a}), rgba(8,8,10,${a2}) 50%, rgba(8,8,10,${a}))`;
   }
 
-  function civInfo(slug){ return CIVS[slug] || { color:'#888', flag:'unknown', cn:slug }; }
+  function civInfo(slug){ return CIVS[slug] || { color:'#888', flag:'unknown' }; }
+  // 文明显示名：中文简称 → 英文名 → 由 slug 拼出的英文（"zhu_xis_legacy" → "Zhu Xis Legacy"）。
+  // 新文明刚同步进来、中文名还没填时走英文兜底，不至于显示空白或裸 slug。
+  function civName(slug){
+    const c = CIVS[slug];
+    return (c && (c.cn || c.en))
+      || String(slug||'').replace(/_/g,' ').replace(/\b[a-z]/g, ch=>ch.toUpperCase());
+  }
 
   function mapName(en){
     const cn = MAP_CN[en] || MAP_CN[(en||'').replace(/^[A-Za-z]+(:[A-Za-z]+)? - /,'').replace(/\s*\(old\)\s*$/i,'')];
@@ -161,7 +168,7 @@
       const d = await r.json();
       const arr = ((d.modes||{})[lb]||{}).civilizations || [];
       const top = arr.slice().sort((a,b)=>b.games_count-a.games_count).slice(0,2);
-      return top.map(c=>civInfo(c.civilization).cn).join('·');
+      return top.map(c=>civName(c.civilization)).join('·');
     }catch(e){ return ''; }
   }
 
