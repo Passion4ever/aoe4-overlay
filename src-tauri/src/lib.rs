@@ -577,8 +577,9 @@ fn report_remote_data(app: AppHandle, report: serde_json::Value) {
 }
 
 // 页面直接请求 aoe4world 失败时的备用通道（见 index.html 的 apiGet）：由程序本体代为请求。
-// 云端实测：很旧的 WebView2（131）发出的请求会被 aoe4world 以 429 拒绝，
-// 而同一台机器上非浏览器的请求是正常的。
+// aoe4world 按浏览器标识拒绝请求：标识里的 Chrome/Edge 版本太旧（实测 144 及以下）会被当成
+// 伪造标识的爬虫返回 429，WebView2 更新被禁用的机器上横幅因此永远不出现。
+// 这里用如实的程序标识（AoE4Overlay/版本号）请求，不冒充浏览器。
 // 只允许访问 aoe4world 公开接口下的路径（字母、数字和 / _ -），不是通用的联网入口。
 #[tauri::command(async)]
 fn api_get(app: AppHandle, path: String) -> Result<serde_json::Value, String> {
