@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       all_refs:
-        description: 同时把 legacy 分支和全部 v* 标签也覆盖成 GitHub 的版本（必须同时勾选 force）
+        description: 同时把全部 v* 标签覆盖成 GitHub 的版本，并删除 Gitee 上 GitHub 已没有的分支（必须同时勾选 force）
         type: boolean
         default: false
 
@@ -82,22 +82,41 @@ jobs:
           fi
           echo "✓ Gitee 的 main 已同步到 ${new}"
 
-          # 可选：legacy 分支和 v* 标签。它们平时不会变，只有 GitHub 这边改写过历史之后才需要重新覆盖一次。
+          # 可选：让 Gitee 的标签和分支列表也与 GitHub 一致。平时用不到，
+          # 只有 GitHub 这边改写过历史、或者删掉了某个分支之后才需要跑一次。
           if [ "$ALL_REFS" = "true" ]; then
             if [ "$FORCE" != "true" ]; then
-              echo "::error::all_refs 会覆盖 Gitee 上已有的分支和标签，必须同时勾选 force。"
+              echo "::error::all_refs 会覆盖 Gitee 上的标签、删除 Gitee 上多余的分支，必须同时勾选 force。"
               exit 1
             fi
-            # 按远端原样取一次（checkout 可能把附注标签换成轻量标签）
-            git fetch -q --force origin "refs/heads/legacy:refs/remotes/origin/legacy" "refs/tags/v*:refs/tags/v*"
-            git push --force "$url" "refs/remotes/origin/legacy:refs/heads/legacy" "refs/tags/v*:refs/tags/v*"
-            want="$(git ls-remote origin refs/heads/legacy 'refs/tags/v*' | sort -k2)"
-            have="$(git ls-remote "$url" refs/heads/legacy 'refs/tags/v*' | sort -k2)"
-            if [ "$want" != "$have" ]; then
-              echo "::error::覆盖后 Gitee 的 legacy / 标签与 GitHub 不一致"
-              diff <(echo "$want") <(echo "$have") || true
+
+            # 标签：按远端原样取一次（checkout 可能把附注标签换成轻量标签），再覆盖过去
+            git fetch -q --force origin "refs/tags/v*:refs/tags/v*"
+            git push --force "$url" "refs/tags/v*:refs/tags/v*"
+
+            # 分支：GitHub 上已经没有的，从 Gitee 删掉。main 和 data 各有自己的流程负责推送，这里不碰内容。
+            gh_heads="$(git ls-remote origin 'refs/heads/*' | cut -f2)"
+            for ref in $(git ls-remote "$url" 'refs/heads/*' | cut -f2); do
+              if ! echo "$gh_heads" | grep -qxF "$ref"; then
+                echo "GitHub 上没有 ${ref}，从 Gitee 删除。"
+                git push "$url" --delete "$ref"
+              fi
+            done
+
+            want_tags="$(git ls-remote origin 'refs/tags/v*' | sort -k2)"
+            have_tags="$(git ls-remote "$url" 'refs/tags/v*' | sort -k2)"
+            if [ "$want_tags" != "$have_tags" ]; then
+              echo "::error::覆盖后 Gitee 的 v* 标签与 GitHub 不一致"
+              diff <(echo "$want_tags") <(echo "$have_tags") || true
               exit 1
             fi
-            echo "✓ Gitee 的 legacy 分支和 v* 标签已与 GitHub 一致："
-            echo "$have" | sed -E 's/^([0-9a-f]{7})[0-9a-f]*\t/  \1  /'
+            want_heads="$(git ls-remote origin 'refs/heads/*' | cut -f2 | sort)"
+            have_heads="$(git ls-remote "$url" 'refs/heads/*' | cut -f2 | sort)"
+            if [ "$want_heads" != "$have_heads" ]; then
+              echo "::error::Gitee 的分支列表与 GitHub 不一致"
+              diff <(echo "$want_heads") <(echo "$have_heads") || true
+              exit 1
+            fi
+            echo "✓ Gitee 的 v* 标签和分支列表已与 GitHub 一致："
+            { echo "$have_tags" | sed -E 's/^([0-9a-f]{7})[0-9a-f]*\t/  \1  /'; echo "$have_heads" | sed 's/^/  /'; }
           fi

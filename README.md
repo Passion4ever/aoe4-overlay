@@ -53,7 +53,7 @@ npm run sync           # 从上游同步文明、旗帜、徽章、地图（加 
 
 显示器、缩放、Windows 版本相关的已知问题和验证记录见 [`docs/compatibility-risks.md`](docs/compatibility-risks.md)，真机测试清单见 [`docs/windows-test-checklist.md`](docs/windows-test-checklist.md)。
 
-旧版本保留在 [`legacy`](../../tree/legacy) 分支。
+重写前的旧版（Electron，1.2.0 及更早）源码见 [`v1.2.0`](../../tree/v1.2.0) 标签。
 
 ## 致谢
 
