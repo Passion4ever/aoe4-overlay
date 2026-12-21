@@ -1,0 +1,46 @@
+name: Test build
+
+# 手动触发的测试构建：在 Windows 上编译免安装单 exe，只作为 Actions 附件供下载，
+# 不创建 Release、不发 Gitee —— 所以老用户不会收到更新提示。
+#
+# 用法：
+#   网页：Actions → Test build → Run workflow（可在下拉框里选要测的分支）
+#   命令：gh workflow run test-build.yml --ref <分支>
+# 编完后在该次运行页面底部的 Artifacts 下载 zip，解压出 exe 拿到 Windows 上双击。
+#
+# 注意：测试版和正式版是同一个应用（单实例 + 共用配置），测试前先从托盘退出正在运行的正式版。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Build portable exe
+        working-directory: src-tauri
+        run: cargo build --release
+
+      # 文件名带上版本号和提交短哈希，方便区分是哪次构建
+      - name: Name the exe
+        id: name
+        shell: bash
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          name="AoE4Overlay-${version}-test-${GITHUB_SHA::7}"
+          cp src-tauri/target/release/aoe4-overlay.exe "${name}.exe"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: ${{ steps.name.outputs.name }}.exe
+          if-no-files-found: error
+          retention-days: 14
