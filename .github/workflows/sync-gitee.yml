@@ -1,11 +1,21 @@
 name: Sync Gitee
 
-# 手动触发：把 GitHub 的 main 推到 Gitee 的 main，让 Gitee 上看到的代码和 README 是最新的。
+# 把 GitHub 的 main 推到 Gitee 的 main，让 Gitee 上看到的代码和 README 始终是最新的。
 # （Gitee 仓库不会自己跟着 GitHub 更新；Release 的 exe、在线数据的 data 分支各有自己的流程，不靠这个。）
 #
+# 触发方式：
+#   - main 有新提交时自动运行；
+#   - 每周同步检查（sync-check）自动提交到 main 之后，由它的脚本手动触发一次
+#     —— 用 GITHUB_TOKEN 推送的提交不会触发 push 类的工作流；
+#   - 也可以在 Actions 页面手动运行。
+#
 # 正常情况下 Gitee 的 main 落后于 GitHub，直接推送即可。
-# 如果两边历史对不上（比如 GitHub 这边改写过历史），默认拒绝，需要勾选 force 才会覆盖 Gitee 的 main。
+# 如果两边历史对不上（比如 GitHub 这边改写过历史），自动运行会失败并提示，
+# 需要手动运行并勾选 force 才会覆盖 Gitee 的 main。
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       force:

@@ -27,6 +27,12 @@ if [ -n "$(git status --porcelain -- src)" ]; then
   # 用 GITHUB_TOKEN 推送不会触发 push 类的 workflow，所以这里手动触发发布
   gh workflow run publish-data.yml --ref main
   echo "已触发 Publish data"
+  # 同理，把这次提交同步到 Gitee 的 main。失败不影响前面已经完成的提交和发布
+  if gh workflow run sync-gitee.yml --ref main; then
+    echo "已触发 Sync Gitee"
+  else
+    echo "::warning::触发 Sync Gitee 失败，Gitee 的 main 会暂时落后，下次 main 有提交时会补上"
+  fi
 else
   echo "上游没有变化，不提交。"
 fi

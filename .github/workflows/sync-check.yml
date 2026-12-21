@@ -15,7 +15,7 @@ on:
 permissions:
   contents: write # 提交到 main
   issues: write
-  actions: write # 保活 + 触发 Publish data
+  actions: write # 保活 + 触发 Publish data、Sync Gitee
 
 concurrency:
   group: sync-check
