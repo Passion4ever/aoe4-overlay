@@ -106,9 +106,12 @@
   const health = window.__health;
   health.send = () => {
     if (!invoke) return;
+    const bar = document.getElementById('bar'), r = bar ? bar.getBoundingClientRect() : {};
     invoke('report_page', { report: { stage: health.stage, at: Date.now(), origin: location.origin,
       visibility: document.visibilityState, dpr: window.devicePixelRatio, ua: navigator.userAgent,
-      fetch: health.fetch, paints: health.paints, fits: health.fits, errors: health.errors } }).catch(()=>{});
+      fetch: health.fetch, paints: health.paints, fits: health.fits, errors: health.errors,
+      bar: { show: !!bar && bar.classList.contains('show'), width: r.width, height: r.height },
+      viewport: { width: window.innerWidth, height: window.innerHeight } } }).catch(()=>{});
   };
 
   function applyCfg(){
