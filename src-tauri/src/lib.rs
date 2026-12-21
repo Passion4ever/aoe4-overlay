@@ -86,6 +86,9 @@ struct AppState {
     monitor: Mutex<String>,  // 当前配置的目标显示器名（空 = 主显示器），fit_overlay 定位用
     last_fit: Mutex<serde_json::Value>, // 前端最近一次贴合请求的参数与结果，仅供「诊断信息」输出
     fit_count: Mutex<u64>,
+    remote_data: Mutex<serde_json::Value>, // 横幅页面上报的在线数据状态（缓存、各数据源是否读得到）
+    page: Mutex<serde_json::Value>, // 横幅页面的自检结果（脚本报错、最近一次拉对局的结果等）
+    page_load: Mutex<Vec<String>>,  // 横幅页面的加载事件（开始 / 完成），页面压根没加载出来时靠它判断
 }
 
 // ── 显示器 ──
@@ -169,6 +172,14 @@ fn create_overlay(app: &AppHandle, cfg: &Config) {
         .skip_taskbar(true)
         .focused(false)
         .initialization_script(&init)
+        .on_page_load(|w, payload| {
+            let st = w.app_handle().state::<AppState>();
+            let mut log = st.page_load.lock().unwrap();
+            if log.len() >= 20 {
+                log.remove(0);
+            }
+            log.push(format!("{:?} {}", payload.event(), payload.url()));
+        })
         .build()
     {
         win.set_ignore_cursor_events(true).ok();
@@ -556,6 +567,18 @@ fn fit_overlay_window(app: &AppHandle, width: f64, height: f64, align: &str, vw:
     changed
 }
 
+// 横幅页面上报在线数据的状态（见 index.html 的 reportRemote）。只存下来给诊断信息用。
+#[tauri::command]
+fn report_remote_data(app: AppHandle, report: serde_json::Value) {
+    *app.state::<AppState>().remote_data.lock().unwrap() = report;
+}
+
+// 横幅页面的自检结果（见 index.html 开头的 __health）。同样只存下来给诊断信息用。
+#[tauri::command]
+fn report_page(app: AppHandle, report: serde_json::Value) {
+    *app.state::<AppState>().page.lock().unwrap() = report;
+}
+
 // ── 诊断信息 ──
 // 把显示器布局、缩放、窗口实际矩形、WebView2 版本写进配置目录下的 diagnostics.txt 并打开。
 // 兼容性问题多半只在别人的机器上出现，有这份文本才知道那台机器上各个数是多少。
@@ -635,6 +658,17 @@ fn diagnostics(app: &AppHandle) -> String {
         "\n[横幅最近一次贴合请求]（bar / viewport 为 CSS 像素）\n{}",
         st.last_fit.lock().unwrap()
     );
+    let _ = writeln!(
+        s,
+        "\n[横幅页面]（load = 页面加载事件；page = 页面自检：fetch 是最近一次拉对局的结果，errors 是脚本报错）\nload = {:?}\npage = {}",
+        st.page_load.lock().unwrap(),
+        st.page.lock().unwrap()
+    );
+    let _ = writeln!(
+        s,
+        "\n[在线数据]（cache = 本机缓存的那份；sources = 逐个数据源实测，仅在探测后才有）\n{}",
+        st.remote_data.lock().unwrap()
+    );
     s
 }
 
@@ -680,6 +714,9 @@ fn diagnostics_json(app: &AppHandle) -> serde_json::Value {
         "overlay": win_json("overlay"),
         "settings": win_json("settings"),
         "last_fit": app.state::<AppState>().last_fit.lock().unwrap().clone(),
+        "remote_data": app.state::<AppState>().remote_data.lock().unwrap().clone(),
+        "page": app.state::<AppState>().page.lock().unwrap().clone(),
+        "page_load": app.state::<AppState>().page_load.lock().unwrap().clone(),
     })
 }
 
@@ -697,12 +734,18 @@ fn dump_diagnostics(app: &AppHandle, dir: &std::path::Path) {
 }
 
 fn open_diagnostics(app: &AppHandle) {
-    let path = config_path(app).with_file_name("diagnostics.txt");
-    if std::fs::write(&path, diagnostics(app)).is_ok() {
-        app.opener()
-            .open_path(path.to_string_lossy(), None::<&str>)
-            .ok();
-    }
+    // 先让横幅页面报一下在线数据的缓存状态（只读本地缓存，不联网），稍等它回报再写文件
+    app.emit("probe-remote", false).ok();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let path = config_path(&app).with_file_name("diagnostics.txt");
+        if std::fs::write(&path, diagnostics(&app)).is_ok() {
+            app.opener()
+                .open_path(path.to_string_lossy(), None::<&str>)
+                .ok();
+        }
+    });
 }
 
 // ── WebView2 运行时检查（仅 Windows）──
@@ -744,6 +787,11 @@ pub fn run() {
                 }
                 return;
             }
+            // --probe-remote-data：让横幅页面把每个在线数据源各读一次，结果随下一次诊断导出给出
+            if argv.iter().any(|a| a == "--probe-remote-data") {
+                app.emit("probe-remote", true).ok();
+                return;
+            }
             open_settings(app);
         }))
         .plugin(tauri_plugin_opener::init())
@@ -755,6 +803,8 @@ pub fn run() {
             launch_overlay,
             open_external,
             list_monitors,
+            report_remote_data,
+            report_page,
             fit_overlay,
             fit_settings
         ])

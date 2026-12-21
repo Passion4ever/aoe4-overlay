@@ -2,6 +2,14 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
+<script>
+  // 页面自检：记下脚本报错、最近一次拉对局的结果等，报给 Rust，随「诊断信息」一起导出。
+  // 放在最前面，后面任何脚本出错（包括语法不被旧版 WebView2 支持）都能记到。
+  window.__health = { stage: 'head', errors: [], fetch: null, paints: 0, fits: 0, send(){} };
+  window.__health.note = (msg) => { const h = window.__health; if (h.errors.length < 8) h.errors.push(String(msg).slice(0, 300)); h.send(); };
+  addEventListener('error', e => __health.note((e.message || 'error') + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno));
+  addEventListener('unhandledrejection', e => __health.note('unhandledrejection: ' + (e.reason && e.reason.message || e.reason)));
+</script>
 <script src="data.js"></script>
 <script src="remote-data.js"></script>
 <style>
@@ -95,6 +103,13 @@
   };
   let PROFILE = cfg.profileId;
   const invoke = (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) || null;
+  const health = window.__health;
+  health.send = () => {
+    if (!invoke) return;
+    invoke('report_page', { report: { stage: health.stage, at: Date.now(), origin: location.origin,
+      visibility: document.visibilityState, dpr: window.devicePixelRatio, ua: navigator.userAgent,
+      fetch: health.fetch, paints: health.paints, fits: health.fits, errors: health.errors } }).catch(()=>{});
+  };
 
   function applyCfg(){
     const bar = document.getElementById('bar');
@@ -235,6 +250,7 @@
     const width = Math.ceil(r.width), height = Math.ceil(r.height);
     if (!invoke || width <= 50) return;
     let changed = false;
+    health.fits++;
     try{
       // 同时传当前视口 CSS 尺寸：Rust 端按 横幅/视口 的比例换算窗口大小（不依赖任何缩放因子）
       changed = await invoke('fit_overlay', { width, height, align: cfg.align,
@@ -256,16 +272,20 @@
     document.getElementById('map').textContent  = mapName(game.map);
     document.getElementById('mode').textContent = (game.kind||'').replace(/_/g,' ');
     document.getElementById('bar').classList.add('show');
+    health.paints++;
     alignCols();
     requestAnimationFrame(fit);
   }
 
   async function render(){
     if(!PROFILE) return; // 没有 profile id（如直接开网页预览）就不请求
+    const hf = health.fetch = { at: Date.now() }; // 这一轮的结果，供诊断信息用
     try{
       const resp = await fetch(API(PROFILE)+'/games/last');
+      hf.status = resp.status;
       if(!resp.ok) return;
       const game = await resp.json();
+      hf.hasGame = !!(game && game.teams);
       if(!game || !game.teams) return;
       const sig = game.game_id+'|'+game.updated_at;
       // 对局没变：只核对一次窗口大小和位置（已对齐时 Rust 端什么都不做）。
@@ -276,6 +296,7 @@
       const lb = game.leaderboard || 'rm_solo';
       const s = sides(game);
       paint();
+      health.send();
 
       // 异步补常用文明（每位玩家一次请求，填好后再贴合一次）
       const all = [...s.left, ...s.right];
@@ -288,10 +309,12 @@
       requestAnimationFrame(fit);
       setTimeout(fit, 250);
       setTimeout(fit, 800);
-    }catch(e){}
+    }catch(e){ hf.error = String(e && e.message || e); }
+    finally{ health.send(); }
   }
 
   applyCfg();
+  health.stage = 'running'; health.send();
   // 先用上次缓存的在线数据（同步、不联网），再去拉最新的；之后每 6 小时刷新一次（程序常驻托盘，可能连开几天）
   const cachedData = RemoteData.loadCache(localStorage);
   if (cachedData) applyRemote(cachedData);
@@ -320,6 +343,28 @@
     });
     // Rust 端在「横幅重新显示」「所在屏缩放比变了」时要求重新贴合
     window.__TAURI__.event.listen('refit', ()=>{ requestAnimationFrame(fit); });
+    // 诊断用：把在线数据的状态报给 Rust。payload 为 true 时把每个数据源各实际读一次（联网），
+    // 否则只报本机缓存。页面来源（Tauri 里是 http://tauri.localhost）也一并报上，跨域问题一看便知。
+    window.__TAURI__.event.listen('probe-remote', async (e)=>{
+      const out = { origin: location.origin, probedAt: Date.now(), sources: null, cache: null };
+      if (e.payload === true){
+        out.sources = [];
+        for (const src of RemoteData.SOURCES){
+          const t0 = performance.now(), r = { kind: src.kind };
+          try{
+            const d = await RemoteData.fetchRemote({ sources: [src] });
+            Object.assign(r, { ok: true, rev: d.rev, civs: Object.keys(d.civs).length, maps: Object.keys(d.maps).length });
+          }catch(err){ Object.assign(r, { ok: false, error: String(err && err.message || err) }); }
+          r.ms = Math.round(performance.now() - t0);
+          out.sources.push(r);
+        }
+      }
+      try{
+        const c = JSON.parse(localStorage.getItem(RemoteData.CACHE_KEY) || 'null');
+        out.cache = c ? { savedAt: c.savedAt, rev: c.data && c.data.rev, civs: Object.keys((c.data && c.data.civs) || {}).length } : null;
+      }catch(err){ out.cache = { error: String(err) }; }
+      invoke('report_remote_data', { report: out });
+    });
   }
 </script>
 </body>
