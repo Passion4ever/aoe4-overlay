@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""AoE4 Overlay 的 Windows 冒烟测试（在 GitHub Actions 的 Windows runner 上运行）。
+
+做的事：预先写好配置 → 启动 exe → 等横幅渲染 → 收集证据并对基本不变量做断言。
+证据有三个互相独立的来源，放在一起才能说明「横幅真的画在了对的位置」：
+  1. 程序自己导出的诊断信息（`exe --dump-diagnostics <目录>`）；
+  2. 本脚本用 Win32 API 从外部查到的窗口矩形、可见性、窗口样式；
+  3. 整屏截图，以及它与「程序没运行时的截图」的差异区域（横幅实际画出来的范围）。
+
+依次跑这些配置：
+  A. runner 的初始分辨率与缩放：居中 / 左上 / 右上 各启动一次，再打开设置窗口；
+  B. 程序运行中把分辨率改掉：不重启，看横幅能否自己回到正确位置；
+  C. 程序运行中把系统缩放改掉（如 150%）：同上；然后在新缩放下重新启动三种对齐。
+B、C 依赖 runner 的虚拟显示器是否支持，改不了就如实记为「跳过」，不算失败。
+
+用法：python smoke_test.py --exe <exe 路径> --out <输出目录>
+任何一条断言不成立时以退出码 1 结束；证据文件无论成败都会写出来。
+"""
+import argparse
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+import urllib.request
+from ctypes import wintypes
+from pathlib import Path
+
+from PIL import Image, ImageChops, ImageGrab
+
+# runner 的控制台默认不是 UTF-8，不改的话打印中文会抛异常
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# ── Win32 准备 ───────────────────────────────────────────────────────────────
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+shcore = ctypes.WinDLL("shcore", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+
+# 本进程必须是「每显示器 DPI 感知」，否则系统缩放不是 100% 时拿到的坐标是被虚拟化过的。
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+except Exception:
+    shcore.SetProcessDpiAwareness(2)
+
+RECT = wintypes.RECT
+POINT = wintypes.POINT
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+
+class DEVMODEW(ctypes.Structure):
+    _fields_ = [
+        ("dmDeviceName", wintypes.WCHAR * 32),
+        ("dmSpecVersion", wintypes.WORD),
+        ("dmDriverVersion", wintypes.WORD),
+        ("dmSize", wintypes.WORD),
+        ("dmDriverExtra", wintypes.WORD),
+        ("dmFields", wintypes.DWORD),
+        ("dmPositionX", wintypes.LONG),
+        ("dmPositionY", wintypes.LONG),
+        ("dmDisplayOrientation", wintypes.DWORD),
+        ("dmDisplayFixedOutput", wintypes.DWORD),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", wintypes.WCHAR * 32),
+        ("dmLogPixels", wintypes.WORD),
+        ("dmBitsPerPel", wintypes.DWORD),
+        ("dmPelsWidth", wintypes.DWORD),
+        ("dmPelsHeight", wintypes.DWORD),
+        ("dmDisplayFlags", wintypes.DWORD),
+        ("dmDisplayFrequency", wintypes.DWORD),
+        ("dmICMMethod", wintypes.DWORD),
+        ("dmICMIntent", wintypes.DWORD),
+        ("dmMediaType", wintypes.DWORD),
+        ("dmDitherType", wintypes.DWORD),
+        ("dmReserved1", wintypes.DWORD),
+        ("dmReserved2", wintypes.DWORD),
+        ("dmPanningWidth", wintypes.DWORD),
+        ("dmPanningHeight", wintypes.DWORD),
+    ]
+
+
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+user32.MonitorFromPoint.restype = wintypes.HMONITOR
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.EnumDisplaySettingsW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DEVMODEW)]
+user32.ChangeDisplaySettingsW.argtypes = [ctypes.POINTER(DEVMODEW), wintypes.DWORD]
+user32.ChangeDisplaySettingsW.restype = wintypes.LONG
+user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+shcore.GetDpiForMonitor.argtypes = [wintypes.HMONITOR, ctypes.c_int, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x8, 0x20, 0x80000, 0x08000000
+WM_CLOSE = 0x0010
+ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
+SPI_GETLOGICALDPIOVERRIDE, SPI_SETLOGICALDPIOVERRIDE = 0x009E, 0x009F
+DPI_STEPS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
+
+OVERLAY_TITLE = "AoE4 Overlay"
+SETTINGS_TITLE = "AoE4 Overlay 设置"
+EDGE_MARGIN = 2  # 程序里「贴边」留的可见边距（物理像素），见 lib.rs 的 fit_overlay
+
+
+def rect_dict(r):
+    return {"left": r.left, "top": r.top, "right": r.right, "bottom": r.bottom,
+            "width": r.right - r.left, "height": r.bottom - r.top}
+
+
+def primary_monitor():
+    """主显示器的矩形、工作区和有效 DPI（物理像素）。"""
+    hmon = user32.MonitorFromPoint(POINT(0, 0), 1)
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+    dx, dy = wintypes.UINT(0), wintypes.UINT(0)
+    shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy))
+    return {"monitor": rect_dict(mi.rcMonitor), "work": rect_dict(mi.rcWork), "dpi": dx.value,
+            "scale_percent": round(dx.value * 100 / 96)}
+
+
+def window_info(title):
+    """从外部查一个窗口：找不到返回 None。所有矩形都是屏幕坐标、物理像素。"""
+    hwnd = user32.FindWindowW(None, title)
+    if not hwnd:
+        return None
+    wr, cr, pt = RECT(), RECT(), POINT(0, 0)
+    user32.GetWindowRect(hwnd, ctypes.byref(wr))
+    user32.GetClientRect(hwnd, ctypes.byref(cr))
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    client = RECT(pt.x, pt.y, pt.x + cr.right, pt.y + cr.bottom)
+    frame = RECT()
+    dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame))  # EXTENDED_FRAME_BOUNDS
+    cloaked = wintypes.DWORD(0)
+    dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+    ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    return {
+        "hwnd": int(hwnd),
+        "visible": bool(user32.IsWindowVisible(hwnd)),
+        "minimized": bool(user32.IsIconic(hwnd)),
+        "cloaked": int(cloaked.value),
+        "window": rect_dict(wr),
+        "client": rect_dict(client),
+        "dwm_frame": rect_dict(frame),
+        "topmost": bool(ex & WS_EX_TOPMOST),
+        "click_through": bool(ex & WS_EX_TRANSPARENT) and bool(ex & WS_EX_LAYERED),
+        "no_activate": bool(ex & WS_EX_NOACTIVATE),
+        "is_foreground": int(user32.GetForegroundWindow() or 0) == int(hwnd),
+    }
+
+
+def grab():
+    """整屏截图。CAPTUREBLT 才能把分层（点击穿透）窗口截进来。"""
+    return ImageGrab.grab(include_layered_windows=True).convert("RGB")
+
+
+def diff_stats(shot, base, client):
+    """横幅实际画出来的范围：截图与「程序没运行时的截图」的差异。
+
+    只看屏幕上半部分（任务栏上的时钟、托盘图标会变，不算）。
+    返回：差异明显的像素的外接矩形、它在窗口客户区内的覆盖率、落在客户区之外的差异像素数。
+    """
+    if shot.size != base.size:
+        return {"error": f"截图尺寸不一致 {shot.size} vs {base.size}"}
+    w, h = shot.size
+    top_half = (0, 0, w, h // 2)
+    d = ImageChops.difference(shot, base).convert("L").crop(top_half)
+    strong = d.point(lambda v: 255 if v > 24 else 0)
+    weak = d.point(lambda v: 255 if v > 6 else 0)
+    out = {"strong_bbox": strong.getbbox(), "weak_bbox": weak.getbbox()}
+    cl, ct = max(client["left"], 0), max(client["top"], 0)
+    cr, cb = min(client["right"], w), min(client["bottom"], h // 2)
+    if cr > cl and cb > ct:
+        count = lambda img: img.histogram()[255]
+        strong_total = count(strong)
+        strong_inside = count(strong.crop((cl, ct, cr, cb)))
+        out["coverage_in_client"] = round(strong_inside / ((cr - cl) * (cb - ct)), 3)
+        # 明显差异里有多大比例落在客户区内：接近 1 说明画出来的东西就在窗口里，屏幕别处没变
+        out["strong_inside_ratio"] = round(strong_inside / strong_total, 4) if strong_total else 0
+        # 客户区之外的轻微差异：把客户区涂黑后还剩多少（系统给窗口画的边线 / 阴影会出现在这里）
+        outside = weak.copy()
+        outside.paste(0, (cl, ct, cr, cb))
+        out["outside_pixels"] = count(outside)
+        out["outside_bbox"] = outside.getbbox()
+    return out
+
+
+# ── 显示模式 / 缩放 ───────────────────────────────────────────────────────────
+def current_mode():
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(DEVMODEW)
+    user32.EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, ctypes.byref(dm))
+    return dm.dmPelsWidth, dm.dmPelsHeight
+
+
+def list_modes():
+    modes, i = {}, 0
+    while True:
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if not user32.EnumDisplaySettingsW(None, i, ctypes.byref(dm)):
+            break
+        key = (dm.dmPelsWidth, dm.dmPelsHeight)
+        # 同一分辨率取色深、刷新率最高的那个
+        if key not in modes or (dm.dmBitsPerPel, dm.dmDisplayFrequency) > (modes[key].dmBitsPerPel, modes[key].dmDisplayFrequency):
+            modes[key] = dm
+        i += 1
+    return modes
+
+
+def set_resolution(width, height):
+    dm = list_modes().get((width, height))
+    if dm is None:
+        return False, "显示器不提供这个分辨率"
+    rc = user32.ChangeDisplaySettingsW(ctypes.byref(dm), 0)
+    time.sleep(3)
+    return (rc == 0 and current_mode() == (width, height)), f"ChangeDisplaySettings 返回 {rc}"
+
+
+def set_scale(percent):
+    """运行中改主显示器的系统缩放（不用注销）。返回 (是否生效, 说明)。"""
+    rel = ctypes.c_int(0)
+    if not user32.SystemParametersInfoW(SPI_GETLOGICALDPIOVERRIDE, 0, ctypes.byref(rel), 0):
+        return False, "读不到当前缩放设置"
+    recommended_idx = -rel.value  # 系统推荐缩放在 DPI_STEPS 里的下标
+    if percent not in DPI_STEPS or not (0 <= recommended_idx < len(DPI_STEPS)):
+        return False, f"推荐缩放下标异常 {recommended_idx}"
+    target_rel = DPI_STEPS.index(percent) - recommended_idx
+    ok = user32.SystemParametersInfoW(SPI_SETLOGICALDPIOVERRIDE, ctypes.c_uint(target_rel & 0xFFFFFFFF).value, None, 1)
+    time.sleep(4)
+    now = primary_monitor()["scale_percent"]
+    return (bool(ok) and now == percent), f"推荐 {DPI_STEPS[recommended_idx]}%，设置后实际 {now}%"
+
+
+# ── 被测程序 ──────────────────────────────────────────────────────────────────
+class App:
+    def __init__(self, exe, out):
+        self.exe, self.out, self.proc = str(exe), Path(out), None
+        self.config_path = Path(os.environ["APPDATA"]) / "com.aoe4.overlay" / "config.json"
+
+    def launch(self, profile_id, position, zoom=75):
+        self.kill()
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps({
+            "profile_id": str(profile_id), "position": position, "opacity": 100, "zoom": zoom,
+            "hotkey": "", "badge_style": "default", "monitor": "",
+        }), encoding="utf-8")
+        self.proc = subprocess.Popen([self.exe])
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def kill(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.proc = None
+            time.sleep(1.5)  # 等 WebView2 子进程和单实例锁释放
+
+    def dump(self, dest):
+        """让正在运行的实例导出诊断信息到 dest，返回解析后的 JSON（失败返回 None）。"""
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        target = dest / "diagnostics.json"
+        if target.exists():
+            target.unlink()
+        try:
+            subprocess.run([self.exe, "--dump-diagnostics", str(dest.resolve())], timeout=20)
+        except subprocess.TimeoutExpired:
+            return None
+        for _ in range(50):
+            if target.exists():
+                try:
+                    return json.loads(target.read_text(encoding="utf-8"))
+                except (ValueError, OSError):
+                    pass
+            time.sleep(0.2)
+        return None
+
+    def open_settings(self):
+        """再启动一次不带参数：单实例机制会让已运行的实例打开设置窗口。"""
+        subprocess.run([self.exe], timeout=20)
+
+
+# ── 断言 ──────────────────────────────────────────────────────────────────────
+class Report:
+    def __init__(self):
+        self.scenarios = []
+
+    def scenario(self, name):
+        s = {"name": name, "checks": [], "facts": {}, "skipped": None}
+        self.scenarios.append(s)
+        return s
+
+    @staticmethod
+    def check(s, label, ok, detail=""):
+        s["checks"].append({"label": label, "ok": bool(ok), "detail": str(detail)})
+        print(f"  [{'通过' if ok else '失败'}] {label}  {detail}", flush=True)
+
+    def failed(self):
+        return [(s["name"], c) for s in self.scenarios for c in s["checks"] if not c["ok"]]
+
+
+def alignment_error(position, client, mon):
+    """可见横幅（客户区）相对显示器的贴边误差，物理像素。0 表示完全符合预期。"""
+    left_gap = client["left"] - mon["left"]
+    right_gap = mon["right"] - client["right"]
+    if position == "top-left":
+        return abs(left_gap - EDGE_MARGIN), f"左边距 {left_gap}px（预期 {EDGE_MARGIN}）"
+    if position == "top-right":
+        return abs(right_gap - EDGE_MARGIN), f"右边距 {right_gap}px（预期 {EDGE_MARGIN}）"
+    return abs(left_gap - right_gap), f"左边距 {left_gap}px / 右边距 {right_gap}px（预期相等）"
+
+
+def wait_for(app, dest, position, timeout, need_scale=None):
+    """等横幅渲染出来并稳定在正确位置；返回 (诊断JSON, 窗口信息, 用时秒数)。
+
+    「稳定」= 连续三次采样（间隔 1.5 秒）窗口矩形不变，且程序报告最近一次贴合没有再动窗口。
+    """
+    t0, last, same = time.time(), None, 0
+    diag = win = None
+    while time.time() - t0 < timeout:
+        if not app.alive():
+            break
+        win = window_info(OVERLAY_TITLE)
+        if win is None:
+            # 窗口还没建出来：这时程序可能还没注册单实例，不能发导出命令（会变成两个实例）
+            time.sleep(0.5)
+            continue
+        diag = app.dump(dest)
+        fit = (diag or {}).get("last_fit") or {}
+        rendered = bool(win and win["visible"] and fit and fit.get("bar", {}).get("width", 0) > 50)
+        if rendered:
+            mon = primary_monitor()
+            err, _ = alignment_error(position, win["client"], mon["monitor"])
+            scale_ok = need_scale is None or abs((diag["overlay"] or {}).get("scale_factor", 0) - need_scale) < 0.01
+            key = (json.dumps(win["window"]), json.dumps(win["client"]))
+            same = same + 1 if key == last else 1
+            last = key
+            if same >= 3 and fit.get("changed") is False and err <= 1 and scale_ok:
+                return diag, win, round(time.time() - t0, 1)
+        time.sleep(1.5)
+    return diag, win, round(time.time() - t0, 1)
+
+
+def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=None):
+    """采集一份完整证据并做全部断言。base 是同一显示模式下程序没运行时的截图（可为 None，稍后补）。"""
+    dest = Path(dest)
+    diag, win, took = wait_for(app, dest, position, timeout, need_scale)
+    time.sleep(1.0)
+    shot = grab()
+    shot.save(dest / "screen.png")
+    mon = primary_monitor()
+    (dest / "win32.json").write_text(json.dumps({"overlay": win, "primary": mon}, ensure_ascii=False, indent=2), encoding="utf-8")
+    C = report.check
+    C(s, "进程仍在运行", app.alive())
+    C(s, "横幅窗口存在", win is not None)
+    C(s, "诊断信息导出成功", diag is not None)
+    if not win or not diag:
+        return shot, win
+    fit = diag.get("last_fit") or {}
+    ov = diag.get("overlay") or {}
+    client, m = win["client"], mon["monitor"]
+    border = (win["window"]["width"] - client["width"]) / 2
+    s["facts"].update({
+        "等待秒数": took, "显示器": f'{m["width"]}x{m["height"]} @ {mon["scale_percent"]}%',
+        "客户区": f'({client["left"]},{client["top"]}) {client["width"]}x{client["height"]}',
+        "外框": f'({win["window"]["left"]},{win["window"]["top"]}) {win["window"]["width"]}x{win["window"]["height"]}',
+        "单侧不可见边框": border, "顶部内缩": client["top"] - win["window"]["top"],
+        "dpr": fit.get("dpr"), "缩放因子": ov.get("scale_factor"),
+        "bar(CSS)": fit.get("bar"), "viewport(CSS)": fit.get("viewport"), "贴合次数": fit.get("count"),
+        "WebView2": diag.get("webview"),
+    })
+    C(s, "横幅已渲染（前端量到了横幅尺寸）", fit.get("bar", {}).get("width", 0) > 50, fit.get("bar"))
+    C(s, "窗口可见（外部查询）", win["visible"] and not win["minimized"] and not win["cloaked"],
+      f'visible={win["visible"]} minimized={win["minimized"]} cloaked={win["cloaked"]}')
+    C(s, "窗口可见（程序自报）", ov.get("visible") is True)
+    C(s, "窗口置顶", win["topmost"])
+    C(s, "窗口点击穿透", win["click_through"])
+    C(s, "没有抢占前台", not win["is_foreground"])
+    C(s, "可见横幅完全在显示器内",
+      client["left"] >= m["left"] and client["top"] >= m["top"] and client["right"] <= m["right"] and client["bottom"] <= m["bottom"],
+      s["facts"]["客户区"])
+    C(s, "宽高在合理区间", 200 <= client["width"] <= m["width"] and 20 <= client["height"] <= 400,
+      f'{client["width"]}x{client["height"]}')
+    err, text = alignment_error(position, client, m)
+    C(s, f"水平对齐正确（{position}）", err <= 1, text)
+    C(s, "贴顶", 0 <= client["top"] - m["top"] <= 3, f'顶边距 {client["top"] - m["top"]}px')
+    vp, bar = fit.get("viewport", {}), fit.get("bar", {})
+    C(s, "视口与横幅等大（窗口贴合内容）",
+      abs(vp.get("width", 0) - bar.get("width", -9)) <= 1 and abs(vp.get("height", 0) - bar.get("height", -9)) <= 1,
+      f"viewport={vp} bar={bar}")
+    inner = ov.get("inner") or {}
+    C(s, "程序自报的客户区与外部查询一致",
+      inner.get("width") == client["width"] and inner.get("height") == client["height"], f"自报 {inner}")
+    C(s, "已收敛（最近一次贴合没有再动窗口）", fit.get("changed") is False, f'changed={fit.get("changed")}')
+    if need_scale is not None:
+        C(s, f"程序感知到的缩放因子为 {need_scale}", abs(ov.get("scale_factor", 0) - need_scale) < 0.01, ov.get("scale_factor"))
+    if base is not None:
+        verify_pixels(report, s, dest, shot, base, win)
+    return shot, win
+
+
+def verify_pixels(report, s, dest, shot, base, win):
+    """用截图差异确认横幅真的画出来了，而且就画在窗口客户区里。"""
+    client = win["client"]
+    st = diff_stats(shot, base, client)
+    s["facts"]["截图差异"] = st
+    # 放大的横幅特写，方便人眼看
+    pad = 14
+    box = (max(client["left"] - pad, 0), max(client["top"] - pad, 0),
+           min(client["right"] + pad, shot.width), min(client["bottom"] + pad, shot.height))
+    crop = shot.crop(box)
+    crop.resize((crop.width * 3, crop.height * 3), Image.NEAREST).save(Path(dest) / "banner_x3.png")
+    if "error" in st:
+        report.check(s, "截图可比较", False, st["error"])
+        return
+    bb = st.get("strong_bbox")
+    report.check(s, "截图里横幅区域确实有内容", bb is not None and st.get("coverage_in_client", 0) >= 0.5,
+                 f'客户区内变化像素占比 {st.get("coverage_in_client")}')
+    if bb:
+        # 外接矩形要能罩住客户区的大部分（横幅铺满了窗口），且明显差异基本都在客户区里（没画到别处去）
+        ix = min(bb[2], client["right"]) - max(bb[0], client["left"])
+        iy = min(bb[3], client["bottom"]) - max(bb[1], client["top"])
+        covers = ix >= 0.9 * client["width"] and iy >= 0.8 * client["height"]
+        report.check(s, "画出来的范围与窗口客户区吻合", covers and st.get("strong_inside_ratio", 0) >= 0.97,
+                     f"差异外接矩形 {bb}，客户区 {s['facts']['客户区']}，明显差异落在客户区内的比例 {st.get('strong_inside_ratio')}")
+
+
+def verify_settings(report, s, app, dest):
+    """设置窗口：能打开、完整落在工作区内。"""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    app.open_settings()
+    win = None
+    for _ in range(40):
+        win = window_info(SETTINGS_TITLE)
+        if win and win["visible"]:
+            break
+        time.sleep(0.5)
+    time.sleep(2.0)  # 等 fit_settings 的第二次贴合
+    win = window_info(SETTINGS_TITLE)
+    diag = app.dump(dest)
+    shot = grab()
+    shot.save(dest / "screen.png")
+    mon = primary_monitor()
+    (dest / "win32.json").write_text(json.dumps({"settings": win, "primary": mon}, ensure_ascii=False, indent=2), encoding="utf-8")
+    C = report.check
+    C(s, "设置窗口出现且可见", bool(win and win["visible"]))
+    if not win:
+        return
+    f, w = win["dwm_frame"], mon["work"]
+    s["facts"].update({"窗口可见外框": f'({f["left"]},{f["top"]}) {f["width"]}x{f["height"]}',
+                       "客户区": f'{win["client"]["width"]}x{win["client"]["height"]}',
+                       "工作区": f'({w["left"]},{w["top"]}) {w["width"]}x{w["height"]}',
+                       "显示器": f'{mon["monitor"]["width"]}x{mon["monitor"]["height"]} @ {mon["scale_percent"]}%'})
+    C(s, "设置窗口完全在工作区内",
+      f["left"] >= w["left"] and f["top"] >= w["top"] and f["right"] <= w["right"] and f["bottom"] <= w["bottom"],
+      s["facts"]["窗口可见外框"])
+    scale = mon["dpi"] / 96
+    css_w = round(win["client"]["width"] / scale, 1)
+    s["facts"]["客户区宽度折合逻辑像素"] = css_w  # 设计值 400；若 WebView2 的 DPR 与系统缩放不同会偏离
+    C(s, "设置窗口大小在合理区间", 300 <= css_w <= 560 and win["client"]["height"] / scale >= 300,
+      f'{win["client"]["width"]}x{win["client"]["height"]}px')
+    crop = shot.crop((max(f["left"], 0), max(f["top"], 0), min(f["right"], shot.width), min(f["bottom"], shot.height)))
+    crop.save(dest / "settings.png")
+    C(s, "诊断信息里设置窗口可见", bool(diag and (diag.get("settings") or {}).get("visible")))
+    user32.PostMessageW(win["hwnd"], WM_CLOSE, 0, 0)
+    time.sleep(1.0)
+
+
+# ── 主流程 ────────────────────────────────────────────────────────────────────
+def pick_profile():
+    """从 aoe4world 单挑排行榜上取一个有最近对局的公开玩家。"""
+    def get(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "aoe4-overlay-smoke-test"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode("utf-8"))
+    board = get("https://aoe4world.com/api/v0/leaderboards/rm_solo")
+    for p in board.get("players", [])[:10]:
+        try:
+            game = get(f"https://aoe4world.com/api/v0/players/{p['profile_id']}/games/last")
+        except Exception:
+            continue
+        if game and game.get("teams"):
+            return p["profile_id"], p.get("name", ""), game.get("kind", "")
+    raise RuntimeError("排行榜前 10 名里没有找到带最近对局的玩家")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    report = Report()
+    wv = sys.getwindowsversion()
+    env = {"系统": {"major": wv.major, "minor": wv.minor, "build": wv.build},
+           "初始显示": primary_monitor(), "可用分辨率": sorted(list_modes().keys())}
+    print("环境:", json.dumps(env, ensure_ascii=False), flush=True)
+
+    try:
+        profile_id, profile_name, kind = pick_profile()
+    except Exception as e:  # 接口不通属于环境问题，要和程序本身的问题分开
+        (out / "results.json").write_text(json.dumps({"env": env, "infra_error": str(e)}, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"::error::aoe4world 接口不可用，无法测试：{e}")
+        return 2
+    env["测试用玩家"] = {"profile_id": profile_id, "name": profile_name, "最近对局类型": kind}
+    print(f"测试用玩家: {profile_id} {profile_name} ({kind})", flush=True)
+
+    app = App(args.exe, out)
+    try:
+        run_all(report, app, out, profile_id, env)
+    except Exception:
+        s = report.scenario("脚本异常")
+        report.check(s, "测试脚本运行完整", False, traceback.format_exc())
+    finally:
+        app.kill()
+
+    failed = report.failed()
+    (out / "results.json").write_text(json.dumps({"env": env, "scenarios": report.scenarios}, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    write_summary(out, env, report, failed)
+    return 1 if failed else 0
+
+
+def run_all(report, app, out, profile_id, env):
+    # ── A：初始分辨率与缩放 ──
+    base = grab()
+    base.save(out / "A-baseline.png")
+    for position in ("top-center", "top-left", "top-right"):
+        print(f"\n== A · {position}", flush=True)
+        s = report.scenario(f"A · 初始显示模式 · {position}")
+        d = out / f"A-{position}"
+        d.mkdir(exist_ok=True)
+        app.launch(profile_id, position)
+        verify_overlay(report, s, app, d, position, base)
+
+    print("\n== A · 设置窗口", flush=True)
+    verify_settings(report, report.scenario("A · 设置窗口"), app, out / "A-settings")
+
+    # ── B：运行中改分辨率（此时是右上对齐，原来的实现会留在旧位置甚至跑出屏幕）──
+    print("\n== B · 运行中改分辨率", flush=True)
+    s = report.scenario("B · 运行中改分辨率 · top-right（不重启）")
+    before = current_mode()
+    target = next((m for m in [(1920, 1080), (1600, 900), (1280, 720), (1366, 768), (1280, 1024)]
+                   if m != before and m in list_modes()), None)
+    if target is None:
+        s["skipped"] = f"显示器没有可切换的其它分辨率（当前 {before}）"
+    else:
+        ok, why = set_resolution(*target)
+        if not ok:
+            s["skipped"] = f"改分辨率到 {target} 未生效：{why}"
+        else:
+            s["facts"]["分辨率变化"] = f"{before} → {target}"
+            d = out / "B-resolution-top-right"
+            d.mkdir(exist_ok=True)
+            shot, win = verify_overlay(report, s, app, d, "top-right", None, timeout=60)
+            app.kill()
+            base = grab()
+            base.save(out / "B-baseline.png")
+            if win:
+                verify_pixels(report, s, d, shot, base, win)
+            print("\n== B · 新分辨率下重新启动（整体缩放 100%）", flush=True)
+            s2 = report.scenario("B · 新分辨率 · top-center · 整体缩放 100%")
+            d2 = out / "B-top-center-zoom100"
+            d2.mkdir(exist_ok=True)
+            app.launch(profile_id, "top-center", zoom=100)
+            verify_overlay(report, s2, app, d2, "top-center", base)
+    if s["skipped"]:
+        print("  跳过:", s["skipped"], flush=True)
+        base = grab() if not app.alive() else base
+
+    # ── C：运行中改系统缩放 ──
+    start_scale = primary_monitor()["scale_percent"]
+    for percent in (150, 125):
+        if percent == start_scale:
+            continue
+        print(f"\n== C · 运行中把系统缩放改成 {percent}%", flush=True)
+        s = report.scenario(f"C · 运行中改系统缩放 {start_scale}% → {percent}% · top-right（不重启）")
+        app.launch(profile_id, "top-right")
+        d0 = out / f"C-{percent}-before"
+        d0.mkdir(exist_ok=True)
+        wait_for(app, d0, "top-right", 90)
+        ok, why = set_scale(percent)
+        if not ok:
+            s["skipped"] = f"改缩放未生效：{why}"
+            print("  跳过:", s["skipped"], flush=True)
+            set_scale(start_scale)
+            continue
+        s["facts"]["缩放变化"] = why
+        d = out / f"C-{percent}-live-top-right"
+        d.mkdir(exist_ok=True)
+        shot, win = verify_overlay(report, s, app, d, "top-right", None, timeout=60, need_scale=percent / 100)
+        app.kill()
+        base_c = grab()
+        base_c.save(out / f"C-{percent}-baseline.png")
+        if win:
+            verify_pixels(report, s, d, shot, base_c, win)
+        for position in ("top-center", "top-left", "top-right"):
+            print(f"\n== C · {percent}% 下重新启动 · {position}", flush=True)
+            s2 = report.scenario(f"C · 系统缩放 {percent}% · {position}")
+            d2 = out / f"C-{percent}-{position}"
+            d2.mkdir(exist_ok=True)
+            app.launch(profile_id, position)
+            verify_overlay(report, s2, app, d2, position, base_c, need_scale=percent / 100)
+        print(f"\n== C · {percent}% 下的设置窗口", flush=True)
+        verify_settings(report, report.scenario(f"C · 系统缩放 {percent}% · 设置窗口"), app, out / f"C-{percent}-settings")
+        app.kill()
+        set_scale(start_scale)
+
+
+def write_summary(out, env, report, failed):
+    lines = ["# 冒烟测试结果", ""]
+    v = env.get("系统", {})
+    disp = env["初始显示"]
+    lines.append(f"- 系统内部版本：{v.get('major')}.{v.get('minor')}.{v.get('build')}")
+    lines.append(f"- 初始显示：{disp['monitor']['width']}x{disp['monitor']['height']} @ {disp['scale_percent']}%")
+    lines.append(f"- 测试用玩家（aoe4world 排行榜公开数据）：{env['测试用玩家']['profile_id']} {env['测试用玩家']['name']}")
+    total = sum(len(s["checks"]) for s in report.scenarios)
+    lines.append(f"- 断言：共 {total} 条，失败 {len(failed)} 条")
+    lines.append("")
+    for s in report.scenarios:
+        if s["skipped"]:
+            lines += [f"## ⏭ {s['name']}", "", f"跳过：{s['skipped']}", ""]
+            continue
+        bad = [c for c in s["checks"] if not c["ok"]]
+        lines += [f"## {'❌' if bad else '✅'} {s['name']}", ""]
+        for k, val in s["facts"].items():
+            lines.append(f"- {k}：`{json.dumps(val, ensure_ascii=False) if not isinstance(val, str) else val}`")
+        lines.append("")
+        for c in s["checks"]:
+            lines.append(f"- {'✅' if c['ok'] else '❌'} {c['label']} {('— ' + c['detail']) if c['detail'] else ''}")
+        lines.append("")
+    text = "\n".join(lines)
+    (out / "summary.md").write_text(text, encoding="utf-8")
+    gh = os.environ.get("GITHUB_STEP_SUMMARY")
+    if gh:
+        with open(gh, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    for name, c in failed:
+        print(f"::error::{name}: {c['label']} {c['detail'][:300]}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

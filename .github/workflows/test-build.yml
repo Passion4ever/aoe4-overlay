@@ -9,12 +9,25 @@ name: Test build
 # 编完后在该次运行页面底部的 Artifacts 下载 zip，解压出 exe 拿到 Windows 上双击。
 #
 # 注意：测试版和正式版是同一个应用（单实例 + 共用配置），测试前先从托盘退出正在运行的正式版。
+#
+# 冒烟测试（默认开）：编完后在云端的 Windows 机器上真的把 exe 跑起来 —— 预先写好配置、启动、
+# 等横幅渲染，然后检查窗口位置 / 大小 / 可见性并截图。分别在 windows-2022（与 Win10 同一代内核）
+# 和 windows-2025（与 Win11 同一代内核）上各跑一遍。截图和诊断信息在 Artifacts 里的 smoke-* 压缩包，
+# 逐条检查结果直接显示在运行页面的 Summary 里。脚本：.github/scripts/smoke_test.py
+# 云端机器只有一块虚拟显示器、没有游戏，所以多显示器和「盖在全屏游戏上」测不到。
 on:
   workflow_dispatch:
+    inputs:
+      smoke:
+        description: 编完后在云端 Windows 上跑冒烟测试
+        type: boolean
+        default: true
 
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
     steps:
       - uses: actions/checkout@v7
 
@@ -43,4 +56,40 @@ jobs:
           name: ${{ steps.name.outputs.name }}
           path: ${{ steps.name.outputs.name }}.exe
           if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    if: ${{ inputs.smoke }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: app
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check pillow
+
+      - name: Run smoke test
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out
+
+      # 不管成败都把证据传上来：失败时更需要看截图
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-${{ matrix.os }}
+          path: smoke-out
           retention-days: 14
