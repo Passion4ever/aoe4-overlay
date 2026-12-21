@@ -6,8 +6,9 @@ use std::sync::Mutex;
 use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Wry, WebviewUrl,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, Wry,
+    WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tauri_plugin_opener::OpenerExt;
@@ -31,6 +32,10 @@ struct Config {
     hotkey: String,
     #[serde(default = "def_badge")]
     badge_style: String,
+    // 横幅显示在哪块显示器：空 = 主显示器；否则是显示器设备名（如 \\.\DISPLAY2）。
+    // 记住的显示器被拔掉/找不到时自动退回主显示器。
+    #[serde(default)]
+    monitor: String,
 }
 fn def_pos() -> String {
     "top-center".into()
@@ -56,6 +61,7 @@ impl Default for Config {
             zoom: def_zoom(),
             hotkey: def_hotkey(),
             badge_style: def_badge(),
+            monitor: String::new(),
         }
     }
 }
@@ -76,6 +82,36 @@ struct AppInfo {
 struct AppState {
     update: Mutex<Option<UpdateInfo>>,
     update_item: Mutex<Option<MenuItem<Wry>>>,
+    monitor: Mutex<String>,  // 当前配置的目标显示器名（空 = 主显示器），fit_overlay 定位用
+}
+
+// ── 显示器 ──
+#[derive(Serialize, Clone)]
+struct MonitorInfo {
+    name: String,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    scale: f64,
+    primary: bool,
+}
+
+// 目标显示器：配置里记的那块；没配、或那块已不存在，就用主显示器。
+fn target_monitor(app: &AppHandle) -> Option<Monitor> {
+    let want = app.state::<AppState>().monitor.lock().unwrap().clone();
+    if !want.is_empty() {
+        if let Ok(list) = app.available_monitors() {
+            if let Some(m) = list.into_iter().find(|m| m.name() == Some(&want)) {
+                return Some(m);
+            }
+        }
+    }
+    app.primary_monitor().ok().flatten()
+}
+
+fn set_target_monitor(app: &AppHandle, name: &str) {
+    *app.state::<AppState>().monitor.lock().unwrap() = name.to_string();
 }
 
 fn config_path(app: &AppHandle) -> std::path::PathBuf {
@@ -155,6 +191,19 @@ fn open_settings(app: &AppHandle) {
         .ok();
 }
 
+// 显示 / 隐藏横幅（托盘菜单与全局热键共用）。
+// 重新显示时让前端再贴合一次：隐藏期间换了对局、分辨率或显示器布局的话，尺寸和位置可能已过期。
+fn toggle_overlay(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("overlay") {
+        if w.is_visible().unwrap_or(false) {
+            w.hide().ok();
+        } else {
+            w.show().ok();
+            app.emit("refit", ()).ok();
+        }
+    }
+}
+
 // ── 托盘 ──
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let update_item = MenuItem::with_id(app, "update", "（已是最新）", false, None::<&str>)?;
@@ -180,15 +229,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "toggle" => {
-                if let Some(w) = app.get_webview_window("overlay") {
-                    if w.is_visible().unwrap_or(false) {
-                        w.hide().ok();
-                    } else {
-                        w.show().ok();
-                    }
-                }
-            }
+            "toggle" => toggle_overlay(app),
             "settings" => open_settings(app),
             "quit" => app.exit(0),
             "update" => {
@@ -224,13 +265,7 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) {
     let mapped = hotkey.replace('`', "Backquote");
     gs.on_shortcut(mapped.as_str(), |app, _sc, event| {
         if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-            if let Some(w) = app.get_webview_window("overlay") {
-                if w.is_visible().unwrap_or(false) {
-                    w.hide().ok();
-                } else {
-                    w.show().ok();
-                }
-            }
+            toggle_overlay(app);
         }
     })
     .ok();
@@ -324,6 +359,7 @@ fn get_app_info(app: AppHandle) -> AppInfo {
 #[tauri::command]
 fn launch_overlay(app: AppHandle, config: Config) {
     save_config(&app, &config);
+    set_target_monitor(&app, &config.monitor);
     register_hotkey(&app, &config.hotkey);
     let align = match config.position.as_str() {
         "top-left" => "left",
@@ -358,6 +394,35 @@ fn open_external(app: AppHandle, url: String) {
     app.opener().open_url(url, None::<&str>).ok();
 }
 
+// 设置窗口列出可选显示器（只有一块时前端不显示这一项）。
+#[tauri::command]
+fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned());
+    let mut list: Vec<MonitorInfo> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| {
+            let name = m.name()?.clone();
+            Some(MonitorInfo {
+                primary: Some(&name) == primary.as_ref(),
+                name,
+                width: m.size().width,
+                height: m.size().height,
+                x: m.position().x,
+                y: m.position().y,
+                scale: m.scale_factor(),
+            })
+        })
+        .collect();
+    list.sort_by_key(|m| (m.x, m.y)); // 按桌面上从左到右排
+    list
+}
+
 // 设置窗口自适应到内容真实尺寸（同 fit_overlay 的 DPI 自校正），保证任意缩放比下
 // CSS 视口正好 = Electron 原版设计尺寸(宽 400)，底部按钮/页脚不被裁。居中显示。
 #[tauri::command]
@@ -384,44 +449,65 @@ fn fit_settings(app: AppHandle, width: f64, height: f64, vw: f64, vh: f64) {
 }
 
 // 前端量好横幅 CSS 尺寸(width/height) + 当前视口 CSS 尺寸(vw/vh)后调用。
-// 本机 WebView2 的 devicePixelRatio ≠ Tauri 窗口缩放因子，所以不能直接把 CSS 尺寸当窗口逻辑尺寸；
-// 用「当前窗口逻辑尺寸 × 横幅CSS ÷ 当前视口CSS」自校正，一步把视口逼到正好等于横幅。
-// 定位用 Tauri 逻辑像素(屏宽与窗宽同一坐标系)，左/中/右贴顶。
+//
+// 尺寸：WebView2 的 devicePixelRatio 不一定等于 Tauri 的窗口缩放因子，所以不拿 CSS 尺寸直接当窗口尺寸，
+// 而是用「当前客户区物理宽 × 横幅CSS ÷ 视口CSS」推出新的物理宽 —— 这个式子里两种缩放因子都约掉了，
+// 任意缩放比、窗口刚跨到另一块缩放不同的屏上都成立，视口等于横幅时结果就是当前值（不动点）。
+//
+// 位置：全部用物理像素，按目标显示器在虚拟桌面上的坐标算（副屏的 x/y 可以是负数），左/中/右贴顶。
+//
+// 返回值：这次是否动了窗口。动了的话视口要过一会儿才跟上，前端会稍后再调一次核对，直到返回 false。
 #[tauri::command]
-fn fit_overlay(app: AppHandle, width: f64, height: f64, align: String, vw: f64, vh: f64, dpr: f64) {
-    if vw < 1.0 || vh < 1.0 || dpr < 0.1 {
-        return;
+fn fit_overlay(app: AppHandle, width: f64, height: f64, align: String, vw: f64, vh: f64) -> bool {
+    fit_overlay_window(&app, width, height, &align, vw, vh)
+}
+
+fn fit_overlay_window(app: &AppHandle, width: f64, height: f64, align: &str, vw: f64, vh: f64) -> bool {
+    if vw < 1.0 || vh < 1.0 || width < 1.0 || height < 1.0 {
+        return false;
     }
-    let _ = dpr;
-    if let Some(w) = app.get_webview_window("overlay") {
-        let sf = w.scale_factor().unwrap_or(1.0);
-        let isz = w.inner_size().ok();
-        let cur_phys_w = isz.map(|s| s.width as f64).unwrap_or(900.0); // 当前实际物理宽
-        let cur_phys_h = isz.map(|s| s.height as f64).unwrap_or(210.0);
-        let new_w = (cur_phys_w / sf * width / vw).clamp(150.0, 4000.0);
-        let new_h = (cur_phys_h / sf * height / vh).clamp(40.0, 1200.0);
-        w.set_size(LogicalSize::new(new_w, new_h)).ok();
-        // outer_size 含 Windows 不可见边框；可见横幅(客户区)比外框窄 border。
-        // 反向补偿 border，让"可见横幅"真正贴边（左右对称）。居中不受影响(边框对称)。
-        let outer_w = w
-            .outer_size()
-            .map(|s| s.width as f64)
-            .unwrap_or(cur_phys_w);
-        let border = ((outer_w - cur_phys_w) / 2.0).max(0.0); // 单侧不可见边框
-        let screen_phys = app
-            .primary_monitor()
-            .ok()
-            .flatten()
-            .map(|m| m.size().width as f64)
-            .unwrap_or(1920.0);
-        let m = 2.0; // 期望可见边距(物理px)，贴边
-        let x = match align.as_str() {
-            "left" => m - border,
-            "right" => screen_phys - outer_w + border - m,
-            _ => (screen_phys - outer_w) / 2.0,
-        };
-        w.set_position(PhysicalPosition::new(x, 0.0)).ok();
+    let Some(w) = app.get_webview_window("overlay") else {
+        return false;
+    };
+    let Ok(cur) = w.inner_size() else {
+        return false;
+    };
+    if cur.width == 0 || cur.height == 0 {
+        return false;
     }
+    let mut changed = false;
+
+    let new_w = (cur.width as f64 * width / vw).ceil().clamp(50.0, 16000.0) as u32;
+    let new_h = (cur.height as f64 * height / vh).ceil().clamp(20.0, 8000.0) as u32;
+    if new_w != cur.width || new_h != cur.height {
+        w.set_size(PhysicalSize::new(new_w, new_h)).ok();
+        changed = true;
+    }
+
+    // 无边框窗口默认带系统阴影边框：外框比可见的客户区左右各宽出一圈看不见的边
+    // （厚度随缩放比变；Win11 顶部还多 1~2px）。反向补偿它，让「可见横幅」真正贴边。
+    // 必须在改完尺寸之后重新读内外宽，拿改之前的内宽去减新外宽会把尺寸变化量错算成边框。
+    let inner_w = w.inner_size().map(|s| s.width).unwrap_or(new_w) as f64;
+    let outer_w = w.outer_size().map(|s| s.width as f64).unwrap_or(inner_w);
+    let border = ((outer_w - inner_w) / 2.0).max(0.0); // 单侧不可见边框
+
+    let Some(mon) = target_monitor(app) else {
+        return changed;
+    };
+    let (mon_x, mon_y) = (mon.position().x as f64, mon.position().y);
+    let mon_w = mon.size().width as f64;
+    let m = 2.0; // 期望可见边距(物理px)，贴边
+    let x = match align {
+        "left" => mon_x + m - border,
+        "right" => mon_x + mon_w - outer_w + border - m,
+        _ => mon_x + (mon_w - outer_w) / 2.0,
+    };
+    let target = PhysicalPosition::new(x.round() as i32, mon_y);
+    if w.outer_position().ok() != Some(target) {
+        w.set_position(target).ok();
+        changed = true;
+    }
+    changed
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -438,13 +524,24 @@ pub fn run() {
             get_app_info,
             launch_overlay,
             open_external,
+            list_monitors,
             fit_overlay,
             fit_settings
         ])
+        .on_window_event(|window, event| {
+            // 横幅所在屏的缩放比变了（改了系统缩放，或被挪到另一块缩放不同的屏）：
+            // 系统会按新缩放重设窗口大小，通知前端重新贴合一次。
+            if window.label() == "overlay" {
+                if let WindowEvent::ScaleFactorChanged { .. } = event {
+                    window.app_handle().emit("refit", ()).ok();
+                }
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             build_tray(&handle)?;
             let cfg = load_config(&handle);
+            set_target_monitor(&handle, &cfg.monitor);
             if cfg.profile_id.is_empty() {
                 open_settings(&handle);
             } else {

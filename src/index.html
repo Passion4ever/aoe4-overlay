@@ -223,14 +223,27 @@
     bar.style.zoom = z;
   }
 
-  function fit(){
+  // 让窗口贴合横幅并定位。Rust 端返回「这次有没有动窗口」：
+  // 动了的话视口要过一会儿才跟上（跨到另一块缩放不同的屏时还会被系统再改一次大小），
+  // 所以稍后再核对，直到不再变化；重试次数有上限，不会死循环。
+  const FIT_RETRY_MS = [50, 100, 200, 400, 800];
+  let fitRound = 0, fitTimer = null;
+  function fit(){ fitRound = 0; doFit(); }
+  async function doFit(){
     const bar = document.getElementById('bar');
     const r = bar.getBoundingClientRect();
     const width = Math.ceil(r.width), height = Math.ceil(r.height);
-    // 同时传当前视口 CSS 尺寸：Rust 端按 视口/窗口 比例自校正（本机 WebView2 的 DPI 比例 ≠ 窗口缩放）
-    if (invoke && width > 50)
-      invoke('fit_overlay', { width, height, align: cfg.align,
+    if (!invoke || width <= 50) return;
+    let changed = false;
+    try{
+      // 同时传当前视口 CSS 尺寸：Rust 端按 横幅/视口 的比例换算窗口大小（不依赖任何缩放因子）
+      changed = await invoke('fit_overlay', { width, height, align: cfg.align,
         vw: window.innerWidth, vh: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+    }catch(e){}
+    if (changed && fitRound < FIT_RETRY_MS.length){
+      clearTimeout(fitTimer);
+      fitTimer = setTimeout(doFit, FIT_RETRY_MS[fitRound++]);
+    }
   }
 
   // 用缓存的 lastGame 重绘 DOM（不联网）。换徽章风格/对齐等纯视觉变更走这里。
@@ -255,7 +268,10 @@
       const game = await resp.json();
       if(!game || !game.teams) return;
       const sig = game.game_id+'|'+game.updated_at;
-      if(sig === lastSig) return; lastSig = sig; civCache = {}; lastGame = game;
+      // 对局没变：只核对一次窗口大小和位置（已对齐时 Rust 端什么都不做）。
+      // 分辨率、缩放比、显示器布局在运行中变了的话，最迟一个轮询周期内自动纠正。
+      if(sig === lastSig){ fit(); return; }
+      lastSig = sig; civCache = {}; lastGame = game;
 
       const lb = game.leaderboard || 'rm_solo';
       const s = sides(game);
@@ -302,6 +318,8 @@
         requestAnimationFrame(fit); setTimeout(fit, 150); setTimeout(fit, 400); // 多调几次让尺寸+定位收敛
       }
     });
+    // Rust 端在「横幅重新显示」「所在屏缩放比变了」时要求重新贴合
+    window.__TAURI__.event.listen('refit', ()=>{ requestAnimationFrame(fit); });
   }
 </script>
 </body>

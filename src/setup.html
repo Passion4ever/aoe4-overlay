@@ -136,6 +136,13 @@
     </div>
   </div>
 
+  <!-- 只有接了两块及以上显示器时才显示这一项 -->
+  <div class="f" id="monF" style="display:none">
+    <label>显示器</label>
+    <select class="inp" id="mon"></select>
+    <div class="hint">横幅显示在哪块屏上 —— 选你玩游戏的那块</div>
+  </div>
+
   <div class="f">
     <label>段位徽章</label>
     <div class="seg">
@@ -234,10 +241,34 @@
       zoom: parseInt(document.getElementById('zoom').value),
       hotkey: document.getElementById('hk').value,
       badge_style: _badge,
+      monitor: document.getElementById('mon').value, // 空 = 主显示器
     }});
   }
 
   document.getElementById('pid').addEventListener('keydown', e=>{ if(e.key==='Enter') go(); });
+
+  // 显示器下拉框：第一项固定是「主显示器」（存空值，换了主屏也跟着走），其余按桌面从左到右列出。
+  // 设备名形如 \\.\DISPLAY2，末尾数字通常与系统「显示设置 → 标识」里的编号一致。
+  async function loadMonitors(saved){
+    let list = [];
+    try { list = await invoke('list_monitors'); } catch(e){}
+    const sel = document.getElementById('mon');
+    sel.innerHTML = '';
+    const add = (value, text) => { const o = document.createElement('option'); o.value = value; o.textContent = text; sel.appendChild(o); };
+    const main = list.find(m => m.primary);
+    add('', main ? `主显示器 · ${main.width}×${main.height}` : '主显示器');
+    for (const m of list){
+      if (m.primary) continue;
+      const n = (m.name.match(/(\d+)\s*$/) || [])[1];
+      const where = !main ? '' : m.x >= main.x + main.width ? ' · 主屏右侧' : m.x + m.width <= main.x ? ' · 主屏左侧'
+                  : m.y + m.height <= main.y ? ' · 主屏上方' : m.y >= main.y + main.height ? ' · 主屏下方' : '';
+      add(m.name, `${n ? '显示器 '+n : m.name} · ${m.width}×${m.height}${where}`);
+    }
+    // 之前选的那块现在没接着：保留这一项（选中），重新接上后仍然生效；此时横幅临时显示在主屏
+    if (saved && !list.some(m => m.name === saved)) add(saved, '上次选的显示器（未连接，暂用主显示器）');
+    sel.value = saved || '';
+    document.getElementById('monF').style.display = (list.length > 1 || saved) ? '' : 'none';
+  }
 
   // 初始化：拉配置 + 版本 + 更新状态
   (async () => {
@@ -249,6 +280,7 @@
       if(c.opacity){ document.getElementById('opacity').value=c.opacity; document.getElementById('opV').textContent=c.opacity+'%'; }
       if(c.zoom){ document.getElementById('zoom').value=c.zoom; document.getElementById('zmV').textContent=c.zoom+'%'; }
       if(c.hotkey) document.getElementById('hk').value=c.hotkey;
+      await loadMonitors(c.monitor || '');
     } catch(e){}
     try {
       const info = await invoke('get_app_info');
