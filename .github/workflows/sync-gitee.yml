@@ -22,6 +22,10 @@ on:
         description: 两边历史对不上时，用 GitHub 的 main 覆盖 Gitee 的 main
         type: boolean
         default: false
+      all_refs:
+        description: 同时把 legacy 分支和全部 v* 标签也覆盖成 GitHub 的版本（必须同时勾选 force）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +48,7 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           FORCE: ${{ inputs.force }}
+          ALL_REFS: ${{ inputs.all_refs }}
         run: |
           set -euo pipefail
           url="https://${GITHUB_REPOSITORY_OWNER}:${GITEE_TOKEN}@gitee.com/${GITHUB_REPOSITORY}.git"
@@ -54,11 +59,8 @@ jobs:
           echo "Gitee  main: ${old:-（不存在）}"
 
           if [ "$old" = "$new" ]; then
-            echo "已经是最新，不用推送。"
-            exit 0
-          fi
-
-          if [ -z "$old" ]; then
+            echo "main 已经是最新，不用推送。"
+          elif [ -z "$old" ]; then
             git push "$url" "${new}:refs/heads/main"
           else
             git fetch -q "$url" refs/heads/main
@@ -79,3 +81,23 @@ jobs:
             exit 1
           fi
           echo "✓ Gitee 的 main 已同步到 ${new}"
+
+          # 可选：legacy 分支和 v* 标签。它们平时不会变，只有 GitHub 这边改写过历史之后才需要重新覆盖一次。
+          if [ "$ALL_REFS" = "true" ]; then
+            if [ "$FORCE" != "true" ]; then
+              echo "::error::all_refs 会覆盖 Gitee 上已有的分支和标签，必须同时勾选 force。"
+              exit 1
+            fi
+            # 按远端原样取一次（checkout 可能把附注标签换成轻量标签）
+            git fetch -q --force origin "refs/heads/legacy:refs/remotes/origin/legacy" "refs/tags/v*:refs/tags/v*"
+            git push --force "$url" "refs/remotes/origin/legacy:refs/heads/legacy" "refs/tags/v*:refs/tags/v*"
+            want="$(git ls-remote origin refs/heads/legacy 'refs/tags/v*' | sort -k2)"
+            have="$(git ls-remote "$url" refs/heads/legacy 'refs/tags/v*' | sort -k2)"
+            if [ "$want" != "$have" ]; then
+              echo "::error::覆盖后 Gitee 的 legacy / 标签与 GitHub 不一致"
+              diff <(echo "$want") <(echo "$have") || true
+              exit 1
+            fi
+            echo "✓ Gitee 的 legacy 分支和 v* 标签已与 GitHub 一致："
+            echo "$have" | sed -E 's/^([0-9a-f]{7})[0-9a-f]*\t/  \1  /'
+          fi
