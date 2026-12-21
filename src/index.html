@@ -343,6 +343,11 @@
     });
     // Rust 端在「横幅重新显示」「所在屏缩放比变了」时要求重新贴合
     window.__TAURI__.event.listen('refit', ()=>{ requestAnimationFrame(fit); });
+    // 视口大小变了就再核对一次。系统缩放改变后 WebView2 要过一会儿才更新视口和 DPR，
+    // 只靠上面那次 refit 会按旧视口算，窗口会偏大几个像素，直到下一个轮询周期才纠正。
+    // 已对齐时 Rust 端什么都不做，所以不会和自己引起的 resize 循环。
+    let resizeTimer = null;
+    window.addEventListener('resize', ()=>{ clearTimeout(resizeTimer); resizeTimer = setTimeout(fit, 120); });
     // 诊断用：把在线数据的状态报给 Rust。payload 为 true 时把每个数据源各实际读一次（联网），
     // 否则只报本机缓存。页面来源（Tauri 里是 http://tauri.localhost）也一并报上，跨域问题一看便知。
     window.__TAURI__.event.listen('probe-remote', async (e)=>{
