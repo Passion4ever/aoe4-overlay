@@ -790,20 +790,25 @@ fn open_diagnostics(app: &AppHandle) {
 // 广播 "TaskbarCreated"。tao 0.35 处理这条消息时拿着窗口状态锁去调任务栏接口（ITaskbarList::DeleteTab），
 // 这个调用内部会派发消息；恰好有主题更新在排队时，系统会重入窗口过程发 WM_WINDOWPOSCHANGING，
 // tao 在那里再去拿同一把锁 —— 主线程自己等自己，永久卡死：横幅还在画，但托盘、热键、设置窗口全部没反应。
-// 云端 Windows Server 2022 上抓到的主线程调用栈就是这条路径，v1.3.0 同样如此。tao 上游新版本已改成先放锁再调用。
+// 云端 Windows Server 2022 上抓到的主线程调用栈就是这条路径，v1.3.0 同样如此。
+// tao 0.36 起已改成先放锁再调用，但 tauri 2.11 锁定的是 tao 0.35，要升 tauri 才能带上。
 // 做法：给窗口再挂一层窗口过程，抢在 tao 之前把这条消息截下来，不交给它；
-// 需要从任务栏隐藏的窗口（横幅）改为稍后在事件循环里重新声明一次（那条路径不拿着锁调用，是安全的）。
-// tao 升级到带修复的版本后这一段可以删掉。
+// 需要从任务栏隐藏的窗口（横幅）由这里直接调同一个系统接口 —— 这时没有任何锁被拿着，
+// 调用期间系统再怎么重入窗口过程，tao 都能正常拿到它的锁。与 tao 上游的改法等价。
+// 这里故意不调用任何 tauri 的接口：窗口过程可能在 tauri 正忙的时候被系统重入。
+// tauri 升级到带 tao 0.36+ 的版本后这一段可以删掉。
 #[cfg(windows)]
 mod taskbar_guard {
     use std::sync::OnceLock;
-    use tauri::{AppHandle, Manager, WebviewWindow};
+    use tauri::WebviewWindow;
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_SERVER};
+    use windows::Win32::UI::Shell::{
+        DefSubclassProc, ITaskbarList, RemoveWindowSubclass, SetWindowSubclass, TaskbarList,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NCDESTROY};
 
-    static APP: OnceLock<AppHandle> = OnceLock::new();
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
     const SUBCLASS_ID: usize = 0xA0E4;
 
@@ -820,15 +825,14 @@ mod taskbar_guard {
             *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
         if msg == taskbar_created && taskbar_created != 0 {
             if skip_taskbar != 0 {
-                if let Some(app) = APP.get() {
-                    let app2 = app.clone();
-                    // 只是排进事件循环，不在这里同步执行
-                    app.run_on_main_thread(move || {
-                        if let Some(win) = app2.get_webview_window("overlay") {
-                            win.set_skip_taskbar(true).ok();
-                        }
-                    })
-                    .ok();
+                // 主线程的 COM 在建窗口时已由 tao 初始化过；万一失败就只是这次不隐藏，不影响别的
+                let list: windows::core::Result<ITaskbarList> =
+                    unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_SERVER) };
+                if let Ok(list) = list {
+                    unsafe {
+                        let _ = list.HrInit();
+                        let _ = list.DeleteTab(hwnd);
+                    }
                 }
             }
             return LRESULT(0);
@@ -841,7 +845,6 @@ mod taskbar_guard {
 
     // 必须在创建窗口的线程（主线程）上调用；后挂的窗口过程先被调用，所以能抢在 tao 前面
     pub fn install(win: &WebviewWindow, skip_taskbar: bool) {
-        APP.get_or_init(|| win.app_handle().clone());
         if let Ok(hwnd) = win.hwnd() {
             let _ = unsafe { SetWindowSubclass(hwnd, Some(proc), SUBCLASS_ID, skip_taskbar as usize) };
         }
