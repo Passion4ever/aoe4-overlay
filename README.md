@@ -30,7 +30,6 @@ npm run tauri build    # 打包
 ## 致谢
 
 - 对局数据来自 **[aoe4world.com](https://aoe4world.com)**。
-- 「显示玩家所属国家国旗」的想法参考了 **[gearlam/AoE4_Overlay_CS](https://github.com/gearlam/AoE4_Overlay_CS)**，感谢。
 - 国家旗素材来自 [flag-icons](https://github.com/lipis/flag-icons)（MIT）。
 
 ## License
