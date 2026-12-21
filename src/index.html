@@ -41,7 +41,7 @@
   .player.right .pinfo{ align-items:flex-end; }
 
   /* 名字行：国旗 + 名字 */
-  .nameline{ display:flex; align-items:center; gap:6px; width:214px; }
+  .nameline{ display:flex; align-items:center; gap:6px; width:214px; } /* 宽度会被 alignCols 按第二行实际宽度加大 */
   .player.right .nameline{ flex-direction:row-reverse; }
   .cflag{ width:18px; height:13px; object-fit:cover; border-radius:2px;
           outline:1px solid rgba(255,255,255,.35); flex:none; }
@@ -50,7 +50,9 @@
   .c-name.win{color:#46d369;} .c-name.loss{color:#f0625b;}
   .player.right .c-name{ text-align:right; }
 
-  /* 第二行顺序：排名 · 分数 · 胜负 · 常用文明，全部定宽上下对齐 */
+  /* 第二行顺序：排名 · 分数 · 胜负 · 常用文明。
+     下面的宽度只是「最小宽度」：内容更长（四位数评分、三位数胜负场、长文明名、换了字体）时列会自动撑开，
+     不再截成省略号；各玩家的同一列由 alignCols() 统一成最宽的那个，保持上下对齐。 */
   .c-meta{ display:flex; gap:6px; font-size:12px; }
   .player.right .c-meta{ flex-direction:row-reverse; }
   .c-meta span{ flex:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -58,10 +60,10 @@
   .m-civs{ text-align:left; }
   .player.right .m-rank,.player.right .m-rating,.player.right .m-record{ text-align:left; }
   .player.right .m-civs{ text-align:right; }
-  .m-rank  { width:48px; color:rgba(255,255,255,.7); }
-  .m-rating{ width:30px; font-weight:600; }
-  .m-record{ width:50px; }
-  .m-civs  { width:78px; color:rgba(255,255,255,.62); }
+  .m-rank  { min-width:48px; color:rgba(255,255,255,.7); }
+  .m-rating{ min-width:30px; font-weight:600; }
+  .m-record{ min-width:50px; }
+  .m-civs  { min-width:78px; color:rgba(255,255,255,.62); }
   .m-record .w{color:#46d369;} .m-record .l{color:#f0625b;}
 </style>
 </head>
@@ -200,6 +202,27 @@
     }catch(e){ return []; }
   }
 
+  // 把所有玩家的同一列统一成最宽的那个（两侧也取同一宽度，地图名才能保持在正中）。
+  // 量宽度时临时把缩放还原成 1：元素自身带 zoom 时量出来的数在新旧 WebView2 里含义不同，不带 zoom 则没有歧义。
+  // 整个过程同步完成，中间不会被绘制出来。
+  const COLS = ['m-rank','m-rating','m-record','m-civs'];
+  function alignCols(){
+    const bar = document.getElementById('bar');
+    const z = bar.style.zoom; bar.style.zoom = 1;
+    for (const cls of COLS){
+      const els = [...bar.querySelectorAll('.'+cls)];
+      els.forEach(e => e.style.minWidth = '');
+      const w = Math.ceil(Math.max(0, ...els.map(e => e.getBoundingClientRect().width)));
+      if (w) els.forEach(e => e.style.minWidth = w+'px');
+    }
+    // 名字行跟着第二行一起变宽（默认列宽下是 224 → 214，保持原来的观感）
+    bar.querySelectorAll('.pinfo').forEach(p => {
+      const meta = p.querySelector('.c-meta'), nl = p.querySelector('.nameline');
+      if (meta && nl) nl.style.width = Math.max(214, Math.ceil(meta.getBoundingClientRect().width) - 10)+'px';
+    });
+    bar.style.zoom = z;
+  }
+
   function fit(){
     const bar = document.getElementById('bar');
     const r = bar.getBoundingClientRect();
@@ -220,6 +243,7 @@
     document.getElementById('map').textContent  = mapName(game.map);
     document.getElementById('mode').textContent = (game.kind||'').replace(/_/g,' ');
     document.getElementById('bar').classList.add('show');
+    alignCols();
     requestAnimationFrame(fit);
   }
 
@@ -244,6 +268,7 @@
         const el = document.getElementById('civs-'+p.profile_id);
         if (el) el.textContent = topCivText(p.profile_id);
       }));
+      alignCols(); // 常用文明填进来后列宽可能变了
       requestAnimationFrame(fit);
       setTimeout(fit, 250);
       setTimeout(fit, 800);
