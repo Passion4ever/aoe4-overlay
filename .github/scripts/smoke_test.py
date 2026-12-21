@@ -180,7 +180,7 @@ def grab():
     return ImageGrab.grab(include_layered_windows=True).convert("RGB")
 
 
-def diff_stats(shot, base, client):
+def diff_stats(shot, base, client, ring=3):
     """横幅实际画出来的范围：截图与「程序没运行时的截图」的差异。
 
     只看屏幕上半部分（任务栏上的时钟、托盘图标会变，不算）。
@@ -208,6 +208,14 @@ def diff_stats(shot, base, client):
         outside.paste(0, (cl, ct, cr, cb))
         out["outside_pixels"] = count(outside)
         out["outside_bbox"] = outside.getbbox()
+        # 系统会贴着客户区外沿画一圈 1~2px 的边线（Windows 11 一代的窗口描边）。它不属于横幅内容，
+        # 单独数出来：ring_pixels = 紧贴客户区外 ring 像素内的明显差异；far_pixels = 再往外的（应当接近 0）。
+        rl, rt = max(cl - ring, 0), max(ct - ring, 0)
+        rr, rb = min(cr + ring, w), min(cb + ring, h // 2)
+        strong_ring = count(strong.crop((rl, rt, rr, rb)))
+        out["ring_pixels"] = strong_ring - strong_inside
+        out["far_pixels"] = strong_total - strong_ring
+        out["strong_near_ratio"] = round(strong_ring / strong_total, 4) if strong_total else 0
     return out
 
 
@@ -363,7 +371,9 @@ def wait_for(app, dest, position, timeout, need_scale=None):
         if rendered:
             mon = primary_monitor()
             err, _ = alignment_error(position, win["client"], mon["monitor"])
-            scale_ok = need_scale is None or abs((diag["overlay"] or {}).get("scale_factor", 0) - need_scale) < 0.01
+            scale_ok = need_scale is None or (
+                abs((diag["overlay"] or {}).get("scale_factor", 0) - need_scale) < 0.01
+                and abs((fit.get("dpr") or 0) - need_scale) < 0.01)  # 页面的 DPR 也要跟上，否则贴合是按旧视口算的
             key = (json.dumps(win["window"]), json.dumps(win["client"]))
             same = same + 1 if key == last else 1
             last = key
@@ -389,6 +399,16 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
     if not win or not diag:
         return shot, win
     fit = diag.get("last_fit") or {}
+    page = diag.get("page") or {}
+    s["facts"]["页面加载事件"] = diag.get("page_load")
+    s["facts"]["页面自检"] = page or None
+    C(s, "横幅页面已启动并能与程序通信", page.get("stage") == "running", f'stage={page.get("stage")}')
+    C(s, "横幅页面没有脚本报错", page.get("errors") == [], page.get("errors"))
+    pf = page.get("fetch") or {}
+    C(s, "页面拉到了对局数据", pf.get("status") == 200 and pf.get("hasGame") is True and not pf.get("error"), pf)
+    if not fit.get("bar"):
+        # 没渲染出来：记下脚本自己直接请求同一个接口的结果，区分「网络/接口问题」和「程序问题」
+        s["facts"]["脚本直接请求同一接口"] = probe_api(diag.get("config", {}).get("profile_id"))
     ov = diag.get("overlay") or {}
     client, m = win["client"], mon["monitor"]
     border = (win["window"]["width"] - client["width"]) / 2
@@ -426,6 +446,7 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
     C(s, "已收敛（最近一次贴合没有再动窗口）", fit.get("changed") is False, f'changed={fit.get("changed")}')
     if need_scale is not None:
         C(s, f"程序感知到的缩放因子为 {need_scale}", abs(ov.get("scale_factor", 0) - need_scale) < 0.01, ov.get("scale_factor"))
+        C(s, f"页面的 DPR 为 {need_scale}（贴合是按新视口算的）", abs((fit.get("dpr") or 0) - need_scale) < 0.01, fit.get("dpr"))
     if base is not None:
         verify_pixels(report, s, dest, shot, base, win)
     return shot, win
@@ -434,7 +455,9 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
 def verify_pixels(report, s, dest, shot, base, win):
     """用截图差异确认横幅真的画出来了，而且就画在窗口客户区里。"""
     client = win["client"]
-    st = diff_stats(shot, base, client)
+    client_text = f'({client["left"]},{client["top"]}) {client["width"]}x{client["height"]}'
+    ring = max(2, round(primary_monitor()["dpi"] / 96 * 2))
+    st = diff_stats(shot, base, client, ring)
     s["facts"]["截图差异"] = st
     # 放大的横幅特写，方便人眼看
     pad = 14
@@ -453,8 +476,11 @@ def verify_pixels(report, s, dest, shot, base, win):
         ix = min(bb[2], client["right"]) - max(bb[0], client["left"])
         iy = min(bb[3], client["bottom"]) - max(bb[1], client["top"])
         covers = ix >= 0.9 * client["width"] and iy >= 0.8 * client["height"]
-        report.check(s, "画出来的范围与窗口客户区吻合", covers and st.get("strong_inside_ratio", 0) >= 0.97,
-                     f"差异外接矩形 {bb}，客户区 {s['facts']['客户区']}，明显差异落在客户区内的比例 {st.get('strong_inside_ratio')}")
+        # 贴着客户区外沿的那圈系统边线不算画错地方（单独记为事实），再往外就不该有明显差异了
+        report.check(s, "画出来的范围与窗口客户区吻合", covers and st.get("strong_near_ratio", 0) >= 0.97,
+                     f"差异外接矩形 {bb}，客户区 {client_text}，明显差异落在客户区及其外沿 {ring}px 内的比例 {st.get('strong_near_ratio')}")
+        s["facts"]["客户区外沿的系统边线（像素数）"] = st.get("ring_pixels")
+        s["facts"]["更远处的明显差异（像素数，应接近 0）"] = st.get("far_pixels")
 
 
 def verify_settings(report, s, app, dest):
@@ -499,7 +525,55 @@ def verify_settings(report, s, app, dest):
     time.sleep(1.0)
 
 
+def verify_remote_data(report, s, app, dest):
+    """在线数据：在真实的 Tauri + WebView2 页面里，各数据源到底读不读得到。
+
+    让横幅页面把每个数据源各读一次（exe --probe-remote-data），结果随诊断信息导出。
+    Gitee 接口那一路是国内用户实际走的，读不到算失败；GitHub raw 是备用，只记录。
+    """
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run([app.exe, "--probe-remote-data"], timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    rd = None
+    for _ in range(45):
+        time.sleep(1.0)
+        rd = (app.dump(dest) or {}).get("remote_data")
+        if isinstance(rd, dict) and isinstance(rd.get("sources"), list) and len(rd["sources"]) >= 2:
+            break
+    C = report.check
+    got = isinstance(rd, dict) and isinstance(rd.get("sources"), list)
+    C(s, "页面回报了探测结果", got, "" if got else f"remote_data={rd}")
+    if not got:
+        return
+    s["facts"]["页面来源"] = rd.get("origin")
+    s["facts"]["本机缓存"] = rd.get("cache")
+    by_kind = {x.get("kind"): x for x in rd["sources"]}
+    for kind, x in by_kind.items():
+        s["facts"][f"数据源 {kind}"] = x
+    gitee = by_kind.get("gitee") or {}
+    C(s, "Gitee 接口读取并校验成功", gitee.get("ok") is True and bool(gitee.get("rev")), gitee)
+    raw = by_kind.get("raw") or {}
+    s["facts"]["GitHub raw（备用，不判失败）"] = "成功" if raw.get("ok") else f"失败：{raw.get('error')}"
+    cache = rd.get("cache") or {}
+    C(s, "启动时已把在线数据存进本机缓存（rev 非空）", bool(cache.get("rev")), cache)
+
+
 # ── 主流程 ────────────────────────────────────────────────────────────────────
+def probe_api(profile_id):
+    """脚本自己请求一次「最近一局」接口，只返回结果概要（状态码 / 错误）。"""
+    url = f"https://aoe4world.com/api/v0/players/{profile_id}/games/last"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "aoe4-overlay-smoke-test"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.loads(r.read().decode("utf-8"))
+            return {"status": r.status, "hasGame": bool(body and body.get("teams"))}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 def pick_profile():
     """从 aoe4world 单挑排行榜上取一个有最近对局的公开玩家。"""
     def get(url):
@@ -556,6 +630,7 @@ def main():
 
 def run_all(report, app, out, profile_id, env):
     # ── A：初始分辨率与缩放 ──
+    rendered_any = False
     base = grab()
     base.save(out / "A-baseline.png")
     for position in ("top-center", "top-left", "top-right"):
@@ -565,9 +640,20 @@ def run_all(report, app, out, profile_id, env):
         d.mkdir(exist_ok=True)
         app.launch(profile_id, position)
         verify_overlay(report, s, app, d, position, base)
+        rendered_any = rendered_any or any(c["ok"] for c in s["checks"] if c["label"].startswith("横幅已渲染"))
+
+    print("\n== A · 在线数据", flush=True)
+    verify_remote_data(report, report.scenario("A · 在线数据（Tauri + WebView2 页面内实测）"), app, out / "A-remote-data")
 
     print("\n== A · 设置窗口", flush=True)
     verify_settings(report, report.scenario("A · 设置窗口"), app, out / "A-settings")
+
+    if not rendered_any:
+        # 三种对齐都没渲染出来：后面每个场景都只会再等到超时，没有意义
+        s = report.scenario("B / C · 改分辨率、改缩放")
+        s["skipped"] = "初始显示模式下横幅就没有渲染出来，其余场景不再执行（原因见上面各场景的「页面自检」）"
+        print("  跳过:", s["skipped"], flush=True)
+        return
 
     # ── B：运行中改分辨率（此时是右上对齐，原来的实现会留在旧位置甚至跑出屏幕）──
     print("\n== B · 运行中改分辨率", flush=True)
@@ -627,13 +713,20 @@ def run_all(report, app, out, profile_id, env):
         base_c.save(out / f"C-{percent}-baseline.png")
         if win:
             verify_pixels(report, s, d, shot, base_c, win)
+        live_client = win["client"] if win else None
         for position in ("top-center", "top-left", "top-right"):
             print(f"\n== C · {percent}% 下重新启动 · {position}", flush=True)
             s2 = report.scenario(f"C · 系统缩放 {percent}% · {position}")
             d2 = out / f"C-{percent}-{position}"
             d2.mkdir(exist_ok=True)
             app.launch(profile_id, position)
-            verify_overlay(report, s2, app, d2, position, base_c, need_scale=percent / 100)
+            _, win2 = verify_overlay(report, s2, app, d2, position, base_c, need_scale=percent / 100)
+            if position == "top-right" and live_client and win2:
+                # 运行中改缩放后收敛到的窗口，应当和在新缩放下全新启动的一模一样
+                c2 = win2["client"]
+                report.check(s, "运行中改缩放后的窗口大小与重新启动后一致",
+                             abs(live_client["width"] - c2["width"]) <= 1 and abs(live_client["height"] - c2["height"]) <= 1,
+                             f'运行中改 {live_client["width"]}x{live_client["height"]}，重新启动 {c2["width"]}x{c2["height"]}')
         print(f"\n== C · {percent}% 下的设置窗口", flush=True)
         verify_settings(report, report.scenario(f"C · 系统缩放 {percent}% · 设置窗口"), app, out / f"C-{percent}-settings")
         app.kill()
