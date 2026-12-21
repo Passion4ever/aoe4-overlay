@@ -946,11 +946,83 @@ class NOTIFYICONIDENTIFIER(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT), ("guidItem", GUID)]
 
 
+def tray_toolbar_owners():
+    """Win10 一代的任务栏：把通知区和它的溢出面板里每个图标所属的窗口句柄读出来。
+
+    这两处都是标准的工具栏控件，每个按钮的附加数据指向资源管理器进程里的一小块记录，开头就是图标所属窗口的句柄；
+    所以要到资源管理器的进程里去读。Win11 的任务栏不是这种结构，读不到时返回 None。
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+    k32.VirtualAllocEx.restype = ctypes.c_void_p
+    k32.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+    k32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.POINTER(ctypes.c_size_t)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    send = ctypes.WinDLL("user32", use_last_error=True).SendMessageTimeoutW  # 另取一份，不动别处用的参数声明
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p, wintypes.UINT, wintypes.UINT,
+                     ctypes.POINTER(ctypes.c_size_t)]
+
+    def ask(hwnd, msg, wparam, lparam):
+        out = ctypes.c_size_t(0)
+        ok = send(hwnd, msg, wparam, lparam, 0x0002, 3000, ctypes.byref(out))  # SMTO_ABORTIFHUNG
+        return out.value if ok else None
+
+    toolbars = []
+    tray = user32.FindWindowW("Shell_TrayWnd", None)
+    notify = user32.FindWindowExW(tray, None, "TrayNotifyWnd", None) if tray else None
+    pager = user32.FindWindowExW(notify, None, "SysPager", None) if notify else None
+    if pager:
+        toolbars.append(user32.FindWindowExW(pager, None, "ToolbarWindow32", None))
+    overflow = user32.FindWindowW("NotifyIconOverflowWindow", None)
+    if overflow:
+        toolbars.append(user32.FindWindowExW(overflow, None, "ToolbarWindow32", None))
+    toolbars = [t for t in toolbars if t]
+    if not toolbars:
+        return None
+    owners = []
+    for tb in toolbars:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(tb, ctypes.byref(pid))
+        proc = k32.OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, False, pid.value)  # VM_OPERATION|VM_READ|VM_WRITE|QUERY
+        if not proc:
+            return None
+        remote = k32.VirtualAllocEx(proc, None, 64, 0x3000, 0x04)  # MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
+        try:
+            if not remote:
+                return None
+            count = ask(tb, 0x0418, 0, None) or 0  # TB_BUTTONCOUNT
+            for i in range(min(count, 64)):
+                if not ask(tb, 0x0417, i, remote):  # TB_GETBUTTON
+                    continue
+                button = (ctypes.c_ubyte * 32)()  # 64 位的 TBBUTTON：附加数据在偏移 16
+                got = ctypes.c_size_t(0)
+                if not k32.ReadProcessMemory(proc, remote, button, 32, ctypes.byref(got)):
+                    continue
+                data = int.from_bytes(bytes(button[16:24]), "little")
+                if not data:
+                    continue
+                record = (ctypes.c_ubyte * 8)()
+                if k32.ReadProcessMemory(proc, data, record, 8, ctypes.byref(got)):
+                    owners.append(int.from_bytes(bytes(record), "little"))
+        finally:
+            if remote:
+                k32.VirtualFreeEx(proc, remote, 0, 0x8000)  # MEM_RELEASE
+            k32.CloseHandle(proc)
+    return owners
+
+
 def tray_icon_present(pid):
     """程序的托盘图标是否登记在系统里（不管它显示在任务栏上还是收在溢出区里）。
 
-    托盘图标由程序里一个类名为 tray_icon_app 的隐藏窗口持有；向系统查这个窗口名下的图标位置，查得到就是在。
-    返回 True / False；连那个隐藏窗口都找不到时返回 None。
+    托盘图标由程序里一个类名为 tray_icon_app 的隐藏窗口持有。先直接向系统查这个窗口名下图标的位置（Win11 可行）；
+    查不到再去读通知区的图标清单（Win10 一代，图标收在溢出面板里时前一种办法查不到）。
+    返回 True / False；两种办法都用不上时返回 None。
     """
     user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowExW.restype = wintypes.HWND
@@ -958,21 +1030,29 @@ def tray_icon_present(pid):
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     shell32.Shell_NotifyIconGetRect.argtypes = [ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(RECT)]
     shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
-    hwnd, found_window = None, False
+    hwnd, mine = None, []
     while True:
         hwnd = user32.FindWindowExW(None, hwnd, "tray_icon_app", None)
         if not hwnd:
             break
         owner = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value != pid:
-            continue
-        found_window = True
+        if owner.value == pid:
+            mine.append(int(hwnd))
+    if not mine:
+        return None
+    for h in mine:
         for uid in range(0, 8):
-            ident = NOTIFYICONIDENTIFIER(ctypes.sizeof(NOTIFYICONIDENTIFIER), hwnd, uid, GUID())
+            ident = NOTIFYICONIDENTIFIER(ctypes.sizeof(NOTIFYICONIDENTIFIER), h, uid, GUID())
             if shell32.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(RECT())) == 0:
                 return True
-    return False if found_window else None
+    try:
+        owners = tray_toolbar_owners()
+    except Exception:  # noqa: BLE001
+        owners = None
+    if owners is None:
+        return None
+    return any(h in owners for h in mine)
 
 
 TASKBAR_PS = r"""
@@ -1089,7 +1169,7 @@ def verify_explorer_restart(report, s, app, dest, external):
     if tray_before:
         C(s, "托盘图标仍登记在系统里", tray_icon_present(app.proc.pid) is True)
     else:
-        s["facts"]["托盘图标"] = "重启前就没能从外部查到，这一项没法判断"
+        s["facts"]["托盘图标"] = "重启前就没能从外部查到（查询结果：%s），这一项没法判断" % tray_before
     # 设置窗口能打开，而且它在任务栏上有按钮；横幅没有。
     # 三个时刻各看一次任务栏：设置窗口开着 / 只剩横幅 / 程序已结束。
     # 「开着」与「已结束」不同，说明这个办法看得见本程序的按钮；「只剩横幅」与「已结束」相同，说明横幅没有按钮。
@@ -1222,6 +1302,47 @@ def run_close_race(report, app, out, profile_id, external, rounds):
     app.kill()
 
 
+def close_then_request(report, s, app, dest, external, cycles):
+    """刚改完系统缩放的这段时间里，反复「打开设置窗口 → 关掉 → 紧接着再向程序发一个请求」。
+
+    云端有几台机器正是在这个时间点上程序退出的（tauri 运行时在窗口销毁途中被同步重入）；
+    平时单独做这个动作复现不出来，改完缩放之后才容易撞上。
+    """
+    done, died = 0, None
+    for i in range(cycles):
+        if not app.alive():
+            break
+        subprocess.Popen([app.exe])
+        sw = None
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            sw = window_info(SETTINGS_TITLE)
+            if sw and sw["visible"]:
+                break
+            sw = None
+            time.sleep(0.2)
+        if not sw:
+            break
+        time.sleep(1.0)
+        user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
+        if external or i % 2:
+            subprocess.Popen([app.exe])  # 再启动一次：要求打开设置窗口
+        else:
+            app.dump(Path(dest) / "after-close")
+        time.sleep(2.5)
+        done += 1
+        if not app.alive():
+            died = i + 1
+            break
+        sw = window_info(SETTINGS_TITLE)
+        if sw:
+            user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
+            time.sleep(2.0)
+    s["facts"]["「关掉设置窗口 → 紧接着再发请求」做了几轮"] = done
+    report.check(s, "关掉设置窗口后紧接着再发请求，程序没有退出", died is None,
+                 "" if died is None else f"第 {died} 轮退出：{app.exit_note()}")
+
+
 def run_first_scale(report, app, out, profile_id, external, pre):
     """一台全新机器上只做一件事：启动 → 等横幅出来 → 第一次把系统缩放切到 150%。
 
@@ -1238,6 +1359,10 @@ def run_first_scale(report, app, out, profile_id, external, pre):
         stress_once(report, s, app, out / f"first-{n}-{percent}", percent, external)
         if s["facts"].get("改缩放后 3 秒主线程是否无响应") and s["facts"].get("卡住后多久恢复（秒；null = 300 秒内没有恢复）") is None:
             break  # 已经卡死且没恢复，后面的步骤没有意义
+        if s["skipped"] is None and app.alive():
+            close_then_request(report, s, app, out / f"first-{n}-{percent}", external, 6)
+        if not app.alive():
+            break
     app.kill()
     set_scale(start_scale)
 
