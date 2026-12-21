@@ -879,23 +879,37 @@ fn webview2_missing_prompt(app: &AppHandle) {
     }
 }
 
+// 程序已在运行时又被启动了一次（单实例插件把那次的命令行转交过来）
+fn second_launch(app: &AppHandle, argv: &[String], cwd: &str) {
+    // 带了 --dump-diagnostics <目录>：只导出诊断信息，不弹设置窗口
+    if let Some(i) = argv.iter().position(|a| a == "--dump-diagnostics") {
+        if let Some(dir) = argv.get(i + 1) {
+            dump_diagnostics(app, &std::path::Path::new(cwd).join(dir));
+        }
+        return;
+    }
+    // --probe-remote-data：让横幅页面把每个在线数据源各读一次，结果随下一次诊断导出给出
+    if argv.iter().any(|a| a == "--probe-remote-data") {
+        app.emit("probe-remote", true).ok();
+        return;
+    }
+    open_settings(app);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-            // 再次启动时带了 --dump-diagnostics <目录>：只导出诊断信息，不弹设置窗口
-            if let Some(i) = argv.iter().position(|a| a == "--dump-diagnostics") {
-                if let Some(dir) = argv.get(i + 1) {
-                    dump_diagnostics(app, &std::path::Path::new(&cwd).join(dir));
-                }
-                return;
-            }
-            // --probe-remote-data：让横幅页面把每个在线数据源各读一次，结果随下一次诊断导出给出
-            if argv.iter().any(|a| a == "--probe-remote-data") {
-                app.emit("probe-remote", true).ok();
-                return;
-            }
-            open_settings(app);
+            // 这个回调是在窗口过程里被同步调用的（另一个进程 SendMessage 过来）。系统会在本程序等别的
+            // 跨进程调用返回的空当把它插进来 —— 比如设置窗口正在销毁、tauri 正拿着它的窗口表的时候。
+            // 这时再同步去查窗口或建窗口，tauri 运行时会因为窗口表正被占用而直接崩溃退出。
+            // 所以这里什么都不做，只把事情排进事件循环，等手头的事做完再处理。
+            // （在主线程上直接调 run_on_main_thread 是当场执行，不排队，所以借一个线程转一下。）
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let app2 = app.clone();
+                app.run_on_main_thread(move || second_launch(&app2, &argv, &cwd)).ok();
+            });
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
