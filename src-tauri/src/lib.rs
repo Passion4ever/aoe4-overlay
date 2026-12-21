@@ -15,6 +15,8 @@ use tauri_plugin_opener::OpenerExt;
 const UPDATE_API: &str =
     "https://gitee.com/api/v5/repos/Passion4ever/aoe4-overlay/releases/latest";
 const RELEASES_PAGE: &str = "https://gitee.com/Passion4ever/aoe4-overlay/releases";
+#[cfg(windows)]
+const WEBVIEW2_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
 
 // ── 配置 ──
 #[derive(Serialize, Deserialize, Clone)]
@@ -703,6 +705,34 @@ fn open_diagnostics(app: &AppHandle) {
     }
 }
 
+// ── WebView2 运行时检查（仅 Windows）──
+// 没装 WebView2 时所有窗口都建不出来，而建窗失败是被静默吞掉的 —— 结果就是只有一个点了没反应的托盘图标。
+// 所以启动时先查一下，缺了就用系统原生对话框说明原因（原生对话框不依赖 WebView2）。
+#[cfg(windows)]
+fn webview2_missing_prompt(app: &AppHandle) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND,
+    };
+    let text = HSTRING::from(
+        "这台电脑缺少 Microsoft Edge WebView2 运行时，AoE4 Overlay 无法显示界面。\n\n\
+         点「确定」打开微软官方下载页：选「Evergreen 引导程序」下载并安装，\
+         装完后重新打开本程序即可。",
+    );
+    let title = HSTRING::from("AoE4 Overlay");
+    let ok = unsafe {
+        MessageBoxW(
+            None,
+            &text,
+            &title,
+            MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND,
+        )
+    } == IDOK;
+    if ok {
+        app.opener().open_url(WEBVIEW2_PAGE, None::<&str>).ok();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -739,6 +769,11 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
+            #[cfg(windows)]
+            if tauri::webview_version().is_err() {
+                webview2_missing_prompt(&handle);
+                std::process::exit(0);
+            }
             build_tray(&handle)?;
             let cfg = load_config(&handle);
             set_target_monitor(&handle, &cfg.monitor);
