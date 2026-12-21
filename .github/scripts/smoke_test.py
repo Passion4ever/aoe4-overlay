@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.error
 import urllib.request
 from ctypes import wintypes
 from pathlib import Path
@@ -418,10 +419,16 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
     C(s, "横幅页面已启动并能与程序通信", page.get("stage") == "running", f'stage={page.get("stage")}')
     C(s, "横幅页面没有脚本报错", page.get("errors") == [], page.get("errors"))
     pf = page.get("fetch") or {}
-    C(s, "页面拉到了对局数据", pf.get("status") == 200 and pf.get("hasGame") is True and not pf.get("error"), pf)
-    if not fit.get("bar"):
-        # 没渲染出来：记下脚本自己直接请求同一个接口的结果，区分「网络/接口问题」和「程序问题」
-        s["facts"]["脚本直接请求同一接口"] = probe_api(diag.get("config", {}).get("profile_id"))
+    C(s, "页面拉到了对局数据", pf.get("hasGame") is True and (pf.get("status") == 200 or pf.get("via") == "app"), pf)
+    if pf.get("status") != 200:
+        # 页面直连没成功：记下脚本自己请求同一个接口的结果，区分「网络/接口问题」和「程序问题」；
+        # 再用页面的浏览器标识重放一次，看拒绝是不是冲着这个标识来的
+        pid = diag.get("config", {}).get("profile_id")
+        s["facts"]["页面直连 aoe4world 的结果"] = {k: pf.get(k) for k in ("status", "error") if pf.get(k) is not None}
+        s["facts"]["是否改由程序代为请求成功"] = pf.get("via") == "app" and pf.get("hasGame") is True
+        s["facts"]["脚本直接请求同一接口"] = probe_api(pid)
+        if page.get("ua"):
+            s["facts"]["脚本带上页面的浏览器标识和来源再请求"] = probe_api(pid, page["ua"], page.get("origin"))
     ov = diag.get("overlay") or {}
     client, m = win["client"], mon["monitor"]
     border = (win["window"]["width"] - client["width"]) / 2
@@ -646,14 +653,18 @@ def run_external(report, app, out, profile_id):
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
-def probe_api(profile_id):
+def probe_api(profile_id, ua="aoe4-overlay-smoke-test", origin=None):
     """脚本自己请求一次「最近一局」接口，只返回结果概要（状态码 / 错误）。"""
     url = f"https://aoe4world.com/api/v0/players/{profile_id}/games/last"
+    headers = {"User-Agent": ua}
+    if origin:
+        headers["Origin"] = origin
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "aoe4-overlay-smoke-test"})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
             body = json.loads(r.read().decode("utf-8"))
             return {"status": r.status, "hasGame": bool(body and body.get("teams"))}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code}
     except Exception as e:  # noqa: BLE001
         return {"error": f"{type(e).__name__}: {e}"}
 
