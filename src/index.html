@@ -83,7 +83,7 @@
   </div>
 
 <script>
-  const API = (p) => `https://aoe4world.com/api/v0/players/${p}`;
+  const API_BASE = 'https://aoe4world.com/api/v0/';
   // exe 内置的数据（data.js）是底；在线数据（remote-data.js）校验通过后叠加在上面。
   const BUNDLED = { civs: window.CIVS || {}, maps: window.MAP_CN || {} };
   const BUNDLED_FLAGS = new Set(Object.values(BUNDLED.civs).map(c => c.flag)); // exe 里自带的旗帜图
@@ -113,6 +113,27 @@
       bar: { show: !!bar && bar.classList.contains('show'), width: r.width, height: r.height },
       viewport: { width: window.innerWidth, height: window.innerHeight } } }).catch(()=>{});
   };
+
+  // 取 aoe4world 的 JSON，取不到返回 null。先由页面直接请求；被拒或出错时改由程序本体代为请求（Rust 端 api_get）。
+  // 云端实测：很旧的 WebView2（131）发出的请求会被 aoe4world 以 429 拒绝，同一台机器上非浏览器的请求却正常。
+  // 备用通道成功过一次后本次运行就一直走它，不再每轮先碰一次壁。hf 是记给诊断信息的。
+  let viaApp = false;
+  async function apiGet(path, hf){
+    if (!viaApp){
+      try{
+        const r = await fetch(API_BASE + path);
+        if (hf) hf.status = r.status;
+        if (r.ok) return await r.json();
+      }catch(e){ if (hf) hf.error = String(e && e.message || e); }
+    }
+    if (!invoke) return null;
+    try{
+      const d = await invoke('api_get', { path });
+      viaApp = true;
+      if (hf) hf.via = 'app';
+      return d;
+    }catch(e){ if (hf) hf.appError = String(e && e.message || e); return null; }
+  }
 
   function applyCfg(){
     const bar = document.getElementById('bar');
@@ -212,8 +233,7 @@
   // 拉某玩家本赛季最常用的两个文明，返回 slug 数组
   async function topCivs(pid, lb){
     try{
-      const r = await fetch(API(pid)); if(!r.ok) return [];
-      const d = await r.json();
+      const d = await apiGet('players/'+pid); if(!d) return [];
       const arr = ((d.modes||{})[lb]||{}).civilizations || [];
       const top = arr.slice().sort((a,b)=>b.games_count-a.games_count).slice(0,2);
       return top.map(c=>String(c.civilization||''));
@@ -284,10 +304,7 @@
     if(!PROFILE) return; // 没有 profile id（如直接开网页预览）就不请求
     const hf = health.fetch = { at: Date.now() }; // 这一轮的结果，供诊断信息用
     try{
-      const resp = await fetch(API(PROFILE)+'/games/last');
-      hf.status = resp.status;
-      if(!resp.ok) return;
-      const game = await resp.json();
+      const game = await apiGet('players/'+PROFILE+'/games/last', hf);
       hf.hasGame = !!(game && game.teams);
       if(!game || !game.teams) return;
       const sig = game.game_id+'|'+game.updated_at;

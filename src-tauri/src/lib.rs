@@ -576,6 +576,33 @@ fn report_remote_data(app: AppHandle, report: serde_json::Value) {
     *app.state::<AppState>().remote_data.lock().unwrap() = report;
 }
 
+// 页面直接请求 aoe4world 失败时的备用通道（见 index.html 的 apiGet）：由程序本体代为请求。
+// 云端实测：很旧的 WebView2（131）发出的请求会被 aoe4world 以 429 拒绝，
+// 而同一台机器上非浏览器的请求是正常的。
+// 只允许访问 aoe4world 公开接口下的路径（字母、数字和 / _ -），不是通用的联网入口。
+#[tauri::command(async)]
+fn api_get(app: AppHandle, path: String) -> Result<serde_json::Value, String> {
+    let ok = !path.is_empty()
+        && path.len() <= 120
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-'));
+    if !ok {
+        return Err("bad path".into());
+    }
+    let body = ureq::get(&format!("https://aoe4world.com/api/v0/{path}"))
+        .set(
+            "User-Agent",
+            &format!("AoE4Overlay/{}", app.package_info().version),
+        )
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
 // 横幅页面的自检结果（见 index.html 开头的 __health）。同样只存下来给诊断信息用。
 #[tauri::command]
 fn report_page(app: AppHandle, report: serde_json::Value) {
@@ -808,6 +835,7 @@ pub fn run() {
             list_monitors,
             report_remote_data,
             report_page,
+            api_get,
             fit_overlay,
             fit_settings
         ])
