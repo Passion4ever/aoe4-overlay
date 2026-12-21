@@ -2,6 +2,9 @@ name: Release
 
 # 推送 v* 标签时触发：云端编译免安装单 exe 并发布到 Gitee Release。
 # 你的上行只传几 KB 的 tag，exe 由 GitHub 服务器直接传给 Gitee。
+#
+# 发版步骤：改 src-tauri/tauri.conf.json、Cargo.toml、Cargo.lock 里的版本号 →（可选）写
+# docs/release-notes/v<版本>.md → 提交推送 → 打 v<版本> 标签并推送。
 on:
   push:
     tags:
@@ -11,7 +14,19 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 要把标签连同它的提交历史推到 Gitee，浅克隆推不了
+
+      # 标签和配置里的版本号对不上就立刻停，免得编译完才发现发错了版本
+      - name: Check tag matches version
+        shell: bash
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "v${version}" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::标签是 $GITHUB_REF_NAME，但 tauri.conf.json 里的版本是 ${version}"
+            exit 1
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -23,9 +38,19 @@ jobs:
         working-directory: src-tauri
         run: cargo build --release
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+      # Gitee 仓库不会自动跟着 GitHub 更新。不先把标签推过去，Gitee 建 Release 时会在它自己的
+      # main（很旧）上新建同名标签，Release 页面的「源代码」下载就对不上这个版本。
+      # 这里只新增一个标签，不改动 Gitee 上已有的任何分支。
+      - name: Push tag to Gitee
+        shell: bash
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          # checkout 有时会把附注标签换成指向提交的轻量标签，这里按远端原样重新取一次
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git -c credential.helper= push \
+            "https://${GITHUB_REPOSITORY_OWNER}:${GITEE_TOKEN}@gitee.com/${GITHUB_REPOSITORY}.git" \
+            "refs/tags/${GITHUB_REF_NAME}"
 
       - name: Publish to Gitee
         env:

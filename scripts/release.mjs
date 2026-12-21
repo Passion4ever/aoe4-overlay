@@ -6,6 +6,7 @@
 // 版本号从 src-tauri/tauri.conf.json 读取（tag = v<version>）。
 // 附件取 src-tauri/target/release/aoe4-overlay.exe，上传名 AoE4Overlay-<version>.exe。
 // 令牌从环境变量 GITEE_TOKEN 读取，不写入仓库。
+// 发布说明取 docs/release-notes/<tag>.md（没有就只写一行版本号）。
 // 上传走 Node 原生 https（fetch 对大文件有 5 分钟 header 超时，慢网会失败）。
 
 import { readFile } from "node:fs/promises";
@@ -37,6 +38,19 @@ if (!existsSync(exePath)) {
   process.exit(1);
 }
 
+// 发布说明：有 docs/release-notes/<tag>.md 就用它。
+// 里面不能出现网址 —— 程序检查更新时会把说明里的第一个网址当成下载链接（见 lib.rs 的 check_update），
+// 写了别的网址，用户点「下载新版」就会被带到那里去。
+let notes = `AoE4 Overlay ${tag}`;
+const notesPath = path.join(root, "docs", "release-notes", `${tag}.md`);
+if (existsSync(notesPath)) {
+  notes = (await readFile(notesPath, "utf8")).trim();
+  if (/https?:\/\//i.test(notes)) {
+    console.error(`✗ ${notesPath} 里有网址，会被程序当成下载链接。请删掉后再发布。`);
+    process.exit(1);
+  }
+}
+
 const tokenQS = `access_token=${encodeURIComponent(token)}`;
 console.log(`→ 发布 ${tag}（${exeName}）到 ${OWNER}/${REPO}`);
 
@@ -55,7 +69,8 @@ const createRes = await fetch(`${API}/releases?${tokenQS}`, {
   body: JSON.stringify({
     tag_name: tag,
     name: tag,
-    body: `AoE4 Overlay ${tag}`,
+    body: notes,
+    // 标签已由 release.yml 先推到 Gitee，这里只是接口要求必填；标签不存在时才会用到它
     target_commitish: "main",
   }),
 });
