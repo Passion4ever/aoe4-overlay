@@ -6,8 +6,7 @@ use std::sync::Mutex;
 use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, Wry,
-    WebviewUrl,
+    AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, Wry, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -423,23 +422,42 @@ fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
     list
 }
 
-// 设置窗口自适应到内容真实尺寸（同 fit_overlay 的 DPI 自校正），保证任意缩放比下
-// CSS 视口正好 = Electron 原版设计尺寸(宽 400)，底部按钮/页脚不被裁。居中显示。
+// 设置窗口自适应到内容真实尺寸，保证任意缩放比下 CSS 视口正好 = 设计尺寸(宽 400)，
+// 底部按钮/页脚不被裁。居中显示。
+// 算法同 fit_overlay：「当前客户区物理尺寸 × 内容CSS ÷ 视口CSS」，不依赖任何缩放因子。
 #[tauri::command]
 fn fit_settings(app: AppHandle, width: f64, height: f64, vw: f64, vh: f64) {
-    if vw < 1.0 || vh < 1.0 {
+    if vw < 1.0 || vh < 1.0 || width < 1.0 || height < 1.0 {
         return;
     }
     if let Some(w) = app.get_webview_window("settings") {
-        let sf = w.scale_factor().unwrap_or(1.0);
-        let (cur_w, cur_h) = w
-            .inner_size()
-            .map(|s| (s.width as f64 / sf, s.height as f64 / sf))
-            .unwrap_or((400.0, 560.0));
-        let new_w = (cur_w * width / vw).clamp(200.0, 1400.0);
-        let new_h = (cur_h * height / vh).clamp(200.0, 1800.0);
-        w.set_size(LogicalSize::new(new_w, new_h)).ok();
-        w.center().ok();
+        let Ok(cur) = w.inner_size() else { return };
+        if cur.width == 0 || cur.height == 0 {
+            return; // 最小化时客户区为 0，没法按比例推算
+        }
+        let mut new_w = (cur.width as f64 * width / vw).ceil();
+        let mut new_h = (cur.height as f64 * height / vh).ceil();
+        // 小屏 / 高缩放（如 1366×768@125%、1080p@175%）下内容可能比屏幕还高：
+        // 限制在所在显示器的工作区内（扣掉标题栏和边框），超出的部分由页面滚动。
+        if let Ok(Some(m)) = w.current_monitor() {
+            let area = m.work_area().size;
+            let (deco_w, deco_h) = w
+                .outer_size()
+                .map(|o| {
+                    (
+                        o.width.saturating_sub(cur.width),
+                        o.height.saturating_sub(cur.height),
+                    )
+                })
+                .unwrap_or((0, 0));
+            new_w = new_w.min(area.width.saturating_sub(deco_w) as f64);
+            new_h = new_h.min(area.height.saturating_sub(deco_h) as f64);
+        }
+        let (new_w, new_h) = (new_w.max(200.0) as u32, new_h.max(200.0) as u32);
+        if new_w != cur.width || new_h != cur.height {
+            w.set_size(PhysicalSize::new(new_w, new_h)).ok();
+            w.center().ok();
+        }
         // 内容已就绪+贴合，此刻才显示（窗口创建时是隐藏的）→ 不白屏闪烁
         if !w.is_visible().unwrap_or(true) {
             w.show().ok();

@@ -20,8 +20,13 @@
     display:flex; flex-direction:column;
     padding:22px 24px 8px;
     -webkit-user-select:none; user-select:none;
-    overflow:hidden;
+    /* 正常情况下窗口正好贴合内容，不会滚动。屏幕太矮装不下整个表单时（小屏 + 高缩放），
+       窗口高度被限制在屏幕工作区内，这时允许用滚轮上下滚，保证「应用」按钮够得着。 */
+    overflow-x:hidden; overflow-y:auto;
   }
+  /* 只有真的装不下时才会出现的细滚动条，提示「下面还有内容」 */
+  ::-webkit-scrollbar{width:6px;}
+  ::-webkit-scrollbar-thumb{background:var(--border-h); border-radius:3px;}
 
   /* ── update banner ── */
   .upd{
@@ -217,7 +222,7 @@
   // 量页脚实际底边 + body 下内边距(8) 才是真正的内容高。
   function fitSelf(){
     const ftr = document.querySelector('.ftr');
-    const h = Math.ceil(ftr.getBoundingClientRect().bottom + 8);
+    const h = Math.ceil(ftr.getBoundingClientRect().bottom + window.scrollY + 8); // 加上滚动量：窗口被屏幕高度限制时页面可滚
     invoke('fit_settings', { width: 400, height: h, vw: window.innerWidth, vh: window.innerHeight });
   }
 
