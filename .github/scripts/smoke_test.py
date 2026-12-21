@@ -177,6 +177,25 @@ def window_info(title):
     }
 
 
+def responsive(hwnd, timeout_ms=2000):
+    """窗口所属的线程（就是程序的主线程）还在不在处理消息：发一条空消息，限时等它返回。"""
+    result = ctypes.c_size_t(0)
+    fn = user32.SendMessageTimeoutW
+    fn.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    fn.restype = ctypes.c_size_t
+    SMTO_ABORTIFHUNG = 0x0002
+    return bool(fn(hwnd, 0x0000, 0, 0, SMTO_ABORTIFHUNG, timeout_ms, ctypes.byref(result)))
+
+
+def change_points(samples):
+    """[(秒, 值), ...] 只留下值发生变化的那些点，方便人看。"""
+    out = []
+    for t, v in samples:
+        if not out or out[-1][1] != v:
+            out.append([t, v])
+    return out
+
+
 def grab():
     """整屏截图。CAPTUREBLT 才能把分层（点击穿透）窗口截进来。"""
     return ImageGrab.grab(include_layered_windows=True).convert("RGB")
@@ -272,6 +291,7 @@ def set_scale(percent):
 class App:
     def __init__(self, exe, out):
         self.exe, self.out, self.proc = str(exe), Path(out), None
+        self.dump_error = None  # 最近一次导出诊断失败的原因
         self.config_path = Path(os.environ["APPDATA"]) / "com.aoe4.overlay" / "config.json"
 
     def launch(self, profile_id, position, zoom=75):
@@ -305,16 +325,21 @@ class App:
         if target.exists():
             target.unlink()
         try:
-            subprocess.run([self.exe, "--dump-diagnostics", str(dest.resolve())], timeout=20)
+            done = subprocess.run([self.exe, "--dump-diagnostics", str(dest.resolve())], timeout=20)
         except subprocess.TimeoutExpired:
+            # 第二个进程是靠给正在运行的实例发窗口消息来转交命令的；它卡住说明那个实例没在处理消息
+            self.dump_error = "转交命令的进程 20 秒没有退出"
             return None
         for _ in range(50):
             if target.exists():
                 try:
-                    return json.loads(target.read_text(encoding="utf-8"))
+                    data = json.loads(target.read_text(encoding="utf-8"))
+                    self.dump_error = None
+                    return data
                 except (ValueError, OSError):
                     pass
             time.sleep(0.2)
+        self.dump_error = f"转交命令的进程已退出（退出码 {done.returncode}），但 10 秒内没有写出文件"
         return None
 
     def open_settings(self):
@@ -370,6 +395,7 @@ def wait_for(app, dest, position, timeout, need_scale=None):
     """
     t0, last, same = time.time(), None, 0
     diag = win = None
+    app.pings = []
     while time.time() - t0 < timeout:
         if not app.alive():
             break
@@ -378,6 +404,7 @@ def wait_for(app, dest, position, timeout, need_scale=None):
             # 窗口还没建出来：这时程序可能还没注册单实例，不能发导出命令（会变成两个实例）
             time.sleep(0.5)
             continue
+        app.pings.append((round(time.time() - t0, 1), responsive(win["hwnd"])))
         diag = app.dump(dest)
         fit = (diag or {}).get("last_fit") or {}
         rendered = bool(win and win["visible"] and fit and fit.get("bar", {}).get("width", 0) > 50)
@@ -409,7 +436,20 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
     C = report.check
     C(s, "进程仍在运行", app.alive())
     C(s, "横幅窗口存在", win is not None)
-    C(s, "诊断信息导出成功", diag is not None)
+    C(s, "诊断信息导出成功", diag is not None, "" if diag is not None else app.dump_error)
+    if win:
+        pings = getattr(app, "pings", [])
+        s["facts"]["主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(pings)
+        C(s, "程序主线程一直在处理消息（没有卡死）", bool(pings) and all(v for _, v in pings),
+          f"探测 {len(pings)} 次，无响应 {sum(1 for _, v in pings if not v)} 次")
+    if win and not diag:
+        # 导出不了：再盯 60 秒，看主线程是暂时忙还是一直卡着
+        t0, later = time.time(), []
+        while time.time() - t0 < 60:
+            later.append((round(time.time() - t0, 1), responsive(win["hwnd"])))
+            time.sleep(3)
+        s["facts"]["其后 60 秒的主线程响应情况"] = change_points(later)
+        s["facts"]["60 秒后再导出一次"] = "成功" if app.dump(dest) else f"仍失败：{app.dump_error}"
     if not win or not diag:
         return shot, win
     fit = diag.get("last_fit") or {}
@@ -650,6 +690,47 @@ def run_external(report, app, out, profile_id):
         app.launch(profile_id, position)
         verify_external(report, s, app, d, base)
         app.kill()
+
+    # 运行中改系统缩放后，程序主线程还在不在处理消息（顺序与完整测试一致：先 150% 再 125%）
+    start_scale = primary_monitor()["scale_percent"]
+    for percent in (150, 125):
+        if percent == start_scale:
+            continue
+        print(f"\n== 外部检查 · 运行中把系统缩放改成 {percent}%", flush=True)
+        s = report.scenario(f"只做外部检查 · 运行中改系统缩放 {start_scale}% → {percent}% 后程序是否还响应")
+        app.launch(profile_id, "top-right")
+        watch_scale_change(report, s, app, percent)
+        app.kill()
+        set_scale(start_scale)
+
+
+@guarded
+def watch_scale_change(report, s, app, percent):
+    win = None
+    for _ in range(40):
+        win = window_info(OVERLAY_TITLE)
+        if win:
+            break
+        time.sleep(0.5)
+    report.check(s, "横幅窗口存在", win is not None)
+    if not win:
+        return None, None
+    time.sleep(15)  # 等它启动完、做完第一轮请求
+    report.check(s, "改缩放前主线程有响应", responsive(win["hwnd"]))
+    ok, why = set_scale(percent)
+    if not ok:
+        s["skipped"] = f"改缩放未生效：{why}"
+        return None, None
+    s["facts"]["缩放变化"] = why
+    t0, samples = time.time(), []
+    while time.time() - t0 < 60:
+        samples.append((round(time.time() - t0, 1), responsive(win["hwnd"])))
+        time.sleep(2)
+    s["facts"]["改缩放后 60 秒的主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(samples)
+    report.check(s, "改缩放后程序主线程一直在处理消息（没有卡死）", all(v for _, v in samples),
+                 f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
+    report.check(s, "进程仍在运行", app.alive())
+    return None, win
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
