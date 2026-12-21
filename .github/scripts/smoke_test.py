@@ -11,6 +11,7 @@
   A. runner 的初始分辨率与缩放：居中 / 左上 / 右上 各启动一次，再打开设置窗口；
   B. 程序运行中把分辨率改掉：不重启，看横幅能否自己回到正确位置；
   C. 程序运行中把系统缩放改掉（如 150%）：同上；然后在新缩放下重新启动三种对齐。
+  D. 程序运行中重启资源管理器（任务栏重建）：程序不能卡死，横幅不占任务栏按钮，托盘图标还在。
 B、C 依赖 runner 的虚拟显示器是否支持，改不了就如实记为「跳过」，不算失败。
 
 用法：python smoke_test.py --exe <exe 路径> --out <输出目录>
@@ -302,10 +303,27 @@ class App:
             "profile_id": str(profile_id), "position": position, "opacity": 100, "zoom": zoom,
             "hotkey": "", "badge_style": "default", "monitor": "",
         }), encoding="utf-8")
-        self.proc = subprocess.Popen([self.exe])
+        # 程序没有控制台；把它的标准错误接到文件上，万一崩溃能看到它自己打印的原因
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.stderr_path = self.out / "app-stderr.log"
+        log = open(self.stderr_path, "ab")
+        self.proc = subprocess.Popen([self.exe], stdout=log, stderr=log)
+        log.close()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
+
+    def exit_note(self):
+        """进程已经不在了的话，给出退出码和它最后打印的内容。"""
+        if self.proc is None or self.proc.poll() is None:
+            return ""
+        code = self.proc.returncode & 0xFFFFFFFF
+        tail = ""
+        try:
+            tail = Path(self.stderr_path).read_text(encoding="utf-8", errors="replace")[-600:].strip()
+        except OSError:
+            pass
+        return f"退出码 0x{code:08X}" + (f"；最后的输出：{tail}" if tail else "；没有任何输出")
 
     def kill(self):
         if self.proc is not None:
@@ -435,7 +453,7 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
     mon = primary_monitor()
     (dest / "win32.json").write_text(json.dumps({"overlay": win, "primary": mon}, ensure_ascii=False, indent=2), encoding="utf-8")
     C = report.check
-    C(s, "进程仍在运行", app.alive())
+    C(s, "进程仍在运行", app.alive(), app.exit_note())
     C(s, "横幅窗口存在", win is not None)
     C(s, "诊断信息导出成功", diag is not None, "" if diag is not None else app.dump_error)
     if win:
@@ -656,7 +674,7 @@ def verify_external(report, s, app, dest, base, timeout=90):
     shot.save(dest / "screen.png")
     (dest / "win32.json").write_text(json.dumps({"overlay": win, "primary": mon}, ensure_ascii=False, indent=2), encoding="utf-8")
     C = report.check
-    C(s, "进程仍在运行", app.alive())
+    C(s, "进程仍在运行", app.alive(), app.exit_note())
     C(s, "横幅窗口存在", win is not None)
     if not win:
         return shot, win
@@ -706,6 +724,11 @@ def run_external(report, app, out, profile_id):
         app.kill()
         set_scale(start_scale)
 
+    print("\n== 外部检查 · 运行中重启资源管理器", flush=True)
+    app.launch(profile_id, "top-right")
+    verify_explorer_restart(report, report.scenario("只做外部检查 · 运行中重启资源管理器"), app, out / "external-explorer-restart", True)
+    app.kill()
+
 
 @guarded
 def watch_scale_change(report, s, app, percent):
@@ -732,7 +755,7 @@ def watch_scale_change(report, s, app, percent):
     s["facts"]["改缩放后 60 秒的主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(samples)
     report.check(s, "改缩放后程序主线程一直在处理消息（没有卡死）", all(v for _, v in samples),
                  f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
-    report.check(s, "进程仍在运行", app.alive())
+    report.check(s, "进程仍在运行", app.alive(), app.exit_note())
     return None, win
 
 
@@ -883,7 +906,7 @@ def stress_once(report, s, app, dest, percent, external):
     s["facts"]["这期间主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(samples)
     C(s, "改缩放后程序主线程一直在处理消息（没有卡死）", bool(samples) and all(v for _, v in samples),
       f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
-    C(s, "进程仍在运行", app.alive())
+    C(s, "进程仍在运行", app.alive(), app.exit_note())
     grab().save(dest / "screen.png")
     sw = window_info(SETTINGS_TITLE)
     if sw:
@@ -912,6 +935,291 @@ def run_scale_stress(report, app, out, profile_id, rounds, external):
             print("  跳过:", s["skipped"], flush=True)
         app.kill()
         set_scale(start_scale)
+
+
+# ── 资源管理器重启 ────────────────────────────────────────────────────────────
+class GUID(ctypes.Structure):
+    _fields_ = [("a", wintypes.DWORD), ("b", wintypes.WORD), ("c", wintypes.WORD), ("d", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT), ("guidItem", GUID)]
+
+
+def tray_icon_present(pid):
+    """程序的托盘图标是否登记在系统里（不管它显示在任务栏上还是收在溢出区里）。
+
+    托盘图标由程序里一个类名为 tray_icon_app 的隐藏窗口持有；向系统查这个窗口名下的图标位置，查得到就是在。
+    返回 True / False；连那个隐藏窗口都找不到时返回 None。
+    """
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.Shell_NotifyIconGetRect.argtypes = [ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(RECT)]
+    shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
+    hwnd, found_window = None, False
+    while True:
+        hwnd = user32.FindWindowExW(None, hwnd, "tray_icon_app", None)
+        if not hwnd:
+            break
+        owner = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value != pid:
+            continue
+        found_window = True
+        for uid in range(0, 8):
+            ident = NOTIFYICONIDENTIFIER(ctypes.sizeof(NOTIFYICONIDENTIFIER), hwnd, uid, GUID())
+            if shell32.Shell_NotifyIconGetRect(ctypes.byref(ident), ctypes.byref(RECT())) == 0:
+                return True
+    return False if found_window else None
+
+
+TASKBAR_PS = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+$Scope = [System.Windows.Automation.TreeScope]
+$Any = [System.Windows.Automation.Condition]::TrueCondition
+function ByClass($n) { New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, $n) }
+$all = @(); $list = @()
+foreach ($bar in $AE::RootElement.FindAll($Scope::Children, (ByClass 'Shell_TrayWnd'))) {
+  foreach ($e in $bar.FindAll($Scope::Descendants, $Any)) {
+    $c = $e.Current
+    $all += [pscustomobject]@{ name = $c.Name; cls = $c.ClassName; type = $c.ControlType.ProgrammaticName }
+  }
+  foreach ($tl in $bar.FindAll($Scope::Descendants, (ByClass 'MSTaskListWClass'))) {
+    foreach ($e in $tl.FindAll($Scope::Descendants, $Any)) { $list += $e.Current.Name }
+  }
+  foreach ($e in $bar.FindAll($Scope::Descendants, (ByClass 'Taskbar.TaskListButtonAutomationPeer'))) { $list += $e.Current.Name }
+}
+[pscustomobject]@{ list = @($list); all = @($all) } | ConvertTo-Json -Compress -Depth 4
+"""
+
+
+def taskbar_buttons(save_to=None):
+    """任务栏上「正在运行的应用」那一排按钮的名称（通过系统的界面自动化接口读，不含托盘图标）。读不到返回 None。"""
+    script = Path(os.environ.get("TEMP", ".")) / "taskbar-buttons.ps1"
+    script.write_text(TASKBAR_PS, encoding="ascii")
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                           capture_output=True, timeout=60)
+        data = json.loads(r.stdout.decode("utf-8", "replace"))
+    except Exception as e:  # noqa: BLE001
+        if save_to:
+            Path(save_to).write_text(json.dumps({"error": str(e)}, ensure_ascii=False), encoding="utf-8")
+        return None
+    if save_to:
+        Path(save_to).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    names = data.get("list")
+    if names is None:
+        return None
+    return [n for n in (names if isinstance(names, list) else [names]) if n]
+
+
+def restart_explorer():
+    """结束并重新拉起资源管理器（任务栏会重建，系统随后向所有窗口广播 TaskbarCreated）。返回 (是否重建了, 说明)。"""
+    before = user32.FindWindowW("Shell_TrayWnd", None)
+    subprocess.run(["taskkill", "/f", "/im", "explorer.exe"], capture_output=True)
+    t0, after = time.time(), None
+    while time.time() - t0 < 15:  # 系统通常会自己把它拉起来
+        after = user32.FindWindowW("Shell_TrayWnd", None)
+        if after and int(after) != int(before or 0):
+            break
+        time.sleep(0.25)
+    manual = False
+    if not after or int(after) == int(before or 0):
+        subprocess.Popen(["explorer.exe"])
+        manual = True
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            after = user32.FindWindowW("Shell_TrayWnd", None)
+            if after and int(after) != int(before or 0):
+                break
+            time.sleep(0.25)
+    ok = bool(after) and int(after) != int(before or 0)
+    time.sleep(8)  # 等任务栏把图标和按钮摆好
+    return ok, ("手动拉起" if manual else "系统自动拉起") + f"，任务栏窗口句柄 {int(before or 0)} → {int(after or 0)}"
+
+
+@guarded
+def verify_explorer_restart(report, s, app, dest, external):
+    """程序运行中重启资源管理器：程序不能卡死，横幅还在且不占任务栏按钮，托盘图标还在，设置窗口能打开。"""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    win = None
+    if external:
+        for _ in range(40):
+            win = window_info(OVERLAY_TITLE)
+            if win:
+                break
+            time.sleep(0.5)
+        time.sleep(10)
+    else:
+        _, win, _ = wait_for(app, dest / "before", "top-right", 60)
+    C = report.check
+    C(s, "横幅窗口存在", win is not None)
+    if not win:
+        return None, None
+    tray_before = tray_icon_present(app.proc.pid)
+    s["facts"]["重启前托盘图标是否登记在系统里"] = tray_before
+    pinger = Pinger(win["hwnd"])
+    ok, how = restart_explorer()
+    s["facts"]["资源管理器重启"] = how
+    C(s, "任务栏确实重建了", ok, how)
+    samples = pinger.stop()
+    s["facts"]["重启期间主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(samples)
+    hung = not responsive(win["hwnd"])
+    # 判的是「有没有卡死」：任务栏重建完 8 秒后的最后几次探测必须都有响应；中途个别一次慢不算。
+    C(s, "重启资源管理器之后程序主线程仍在处理消息（没有卡死）",
+      bool(samples) and all(v for _, v in samples[-6:]) and not hung,
+      f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
+    C(s, "进程仍在运行", app.alive(), app.exit_note())
+    win2 = window_info(OVERLAY_TITLE)
+    C(s, "横幅窗口仍在、可见、置顶", bool(win2 and win2["visible"] and win2["topmost"] and not win2["cloaked"]))
+    if hung:
+        s["facts"]["主线程调用栈"] = thread_stacks(app.proc.pid, dest, "stacks-app.txt") or "这台机器上没有调试器"
+        grab().save(dest / "screen.png")
+        return None, win
+    if not external:
+        diag = app.dump(dest)
+        C(s, "诊断信息导出成功", diag is not None, "" if diag else app.dump_error)
+    if tray_before:
+        C(s, "托盘图标仍登记在系统里", tray_icon_present(app.proc.pid) is True)
+    else:
+        s["facts"]["托盘图标"] = "重启前就没能从外部查到，这一项没法判断"
+    # 设置窗口能打开，而且它在任务栏上有按钮；横幅没有。
+    # 三个时刻各看一次任务栏：设置窗口开着 / 只剩横幅 / 程序已结束。
+    # 「开着」与「已结束」不同，说明这个办法看得见本程序的按钮；「只剩横幅」与「已结束」相同，说明横幅没有按钮。
+    second = subprocess.Popen([app.exe])
+    shown = None
+    t0 = time.time()
+    while time.time() - t0 < 25:
+        sw = window_info(SETTINGS_TITLE)
+        if sw and sw["visible"]:
+            shown = round(time.time() - t0, 1)
+            break
+        time.sleep(0.5)
+    C(s, "再次启动 exe 后设置窗口出现", shown is not None, f"{shown} 秒")
+    time.sleep(3)
+    if second.poll() is None:
+        second.kill()
+    snap = {}
+
+    def look(tag):
+        shot = grab()
+        shot.save(dest / f"screen-{tag}.png")
+        snap[tag] = (taskbar_buttons(dest / f"taskbar-{tag}.json"), shot)
+
+    look("settings-open")
+    sw = window_info(SETTINGS_TITLE)
+    if sw:
+        user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
+    time.sleep(4)
+    look("overlay-only")
+    C(s, "横幅窗口此时仍在、可见", bool((window_info(OVERLAY_TITLE) or {}).get("visible")))
+    app.kill()
+    time.sleep(3)
+    look("after-exit")
+
+    names = {k: v[0] for k, v in snap.items()}
+    s["facts"]["任务栏上的应用按钮（设置窗口开着 / 只剩横幅 / 程序已结束）"] = names
+    mon = primary_monitor()
+    m, w = mon["monitor"], mon["work"]
+    pixel = None
+    if w["bottom"] < m["bottom"]:
+        box = (m["left"], w["bottom"], m["left"] + int(m["width"] * 0.7), m["bottom"])  # 不含右侧的托盘和时钟
+
+        def differ(x, y):
+            d = ImageChops.difference(snap[x][1].crop(box), snap[y][1].crop(box)).convert("L")
+            return d.point(lambda v: 255 if v > 24 else 0).histogram()[255]
+
+        pixel = {"设置窗口开着 对比 程序已结束": differ("settings-open", "after-exit"),
+                 "只剩横幅 对比 程序已结束": differ("overlay-only", "after-exit")}
+        s["facts"]["任务栏按钮区域的差异像素"] = pixel
+    if all(v is not None for v in names.values()) and sorted(names["settings-open"]) != sorted(names["after-exit"]):
+        extra = [n for n in names["settings-open"] if n not in names["after-exit"]]
+        C(s, "设置窗口在任务栏上有按钮", bool(extra), "；".join(extra))
+        C(s, "横幅没有占任务栏按钮（只剩横幅时的任务栏按钮与程序结束后完全相同）",
+          sorted(names["overlay-only"]) == sorted(names["after-exit"]),
+          "只剩横幅时：" + "；".join(names["overlay-only"]))
+    elif pixel is not None and pixel["设置窗口开着 对比 程序已结束"] >= 200:
+        s["facts"]["任务栏按钮的判断方式"] = "按钮名称读不到或看不出差别，改用截图比较"
+        C(s, "设置窗口在任务栏上有按钮", True, f"差异 {pixel['设置窗口开着 对比 程序已结束']} 像素")
+        C(s, "横幅没有占任务栏按钮（只剩横幅时的任务栏与程序结束后没有差别）",
+          pixel["只剩横幅 对比 程序已结束"] < 200, f"差异 {pixel['只剩横幅 对比 程序已结束']} 像素")
+    else:
+        C(s, "设置窗口在任务栏上有按钮", False, "两种办法都没看出设置窗口的按钮，横幅是否占按钮也就无从判断")
+    return None, win
+
+
+def run_close_race(report, app, out, profile_id, external, rounds):
+    """反复做「关掉设置窗口 → 紧接着再向程序发一个请求」，看程序会不会退出。
+
+    起因：有一台机器上，设置窗口刚被关掉、紧接着请求导出诊断时，程序进程不见了。
+    请求有两种：再启动一次 exe（要求打开设置窗口，所有版本都有）；导出诊断（只有新版本有）。
+    两次动作之间的间隔从 0 到 0.3 秒轮换，用来撞上「窗口正在销毁」的那一小段时间。
+    """
+    delays = [0.0, 0.01, 0.03, 0.06, 0.1, 0.2, 0.3]
+    s = report.scenario(f"关掉设置窗口后紧接着再发请求 × {rounds} 轮")
+    C = report.check
+    deaths, done = [], 0
+
+    def start():
+        app.launch(profile_id, "top-right")
+        if external:
+            for _ in range(40):
+                if window_info(OVERLAY_TITLE):
+                    break
+                time.sleep(0.5)
+            time.sleep(10)
+        else:
+            wait_for(app, out / "race-before", "top-right", 60)
+
+    def settings_open(timeout=20):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            sw = window_info(SETTINGS_TITLE)
+            if sw and sw["visible"]:
+                return sw
+            time.sleep(0.2)
+        return None
+
+    start()
+    for i in range(rounds):
+        if not app.alive():
+            start()
+        kind = "打开设置" if (external or i % 2) else "导出诊断"
+        delay = delays[i % len(delays)]
+        subprocess.Popen([app.exe])
+        sw = settings_open()
+        if not sw:
+            s["facts"].setdefault("设置窗口没有出现的轮次", []).append(i + 1)
+            continue
+        time.sleep(1.0)
+        user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
+        time.sleep(delay)
+        if kind == "导出诊断":
+            app.dump(out / "race-dump")
+        else:
+            subprocess.Popen([app.exe])
+        time.sleep(2.5)
+        done += 1
+        if not app.alive():
+            note = app.exit_note()
+            print(f"  第 {i + 1} 轮（{kind}，间隔 {delay} 秒）程序退出：{note}", flush=True)
+            deaths.append({"轮次": i + 1, "请求": kind, "间隔秒": delay, "情况": note})
+            continue
+        sw = window_info(SETTINGS_TITLE)
+        if sw:
+            user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
+        time.sleep(2.0)  # 等它彻底关完，再开始下一轮
+    s["facts"]["实际做了几轮"] = done
+    s["facts"]["程序退出的轮次"] = deaths
+    C(s, f"{done} 轮里程序一次都没有退出", not deaths, f"退出 {len(deaths)} 次")
+    app.kill()
 
 
 def run_first_scale(report, app, out, profile_id, external, pre):
@@ -980,6 +1288,8 @@ def main():
                     help="只做一件事：启动后第一次把系统缩放切到 150%，看程序是否还响应（每台全新机器只有一次机会）")
     ap.add_argument("--pre-scale", type=int, default=0, metavar="PERCENT",
                     help="配合 --first-scale：先切到这个缩放，再切 150%")
+    ap.add_argument("--close-race", type=int, default=0, metavar="N",
+                    help="只做一件事：重复 N 轮「关掉设置窗口 → 紧接着再向程序发请求」，看程序会不会退出")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1000,7 +1310,10 @@ def main():
 
     app = App(args.exe, out)
     try:
-        if args.first_scale:
+        if args.close_race > 0:
+            env["模式"] = f"关掉设置窗口后紧接着再发请求 × {args.close_race} 轮" + ("（只做外部检查）" if args.external_only else "")
+            run_close_race(report, app, out, profile_id, args.external_only, args.close_race)
+        elif args.first_scale:
             env["模式"] = "全新机器上第一次改系统缩放" + (f"（先切 {args.pre_scale}%）" if args.pre_scale else "") + ("（只做外部检查）" if args.external_only else "")
             run_first_scale(report, app, out, profile_id, args.external_only, args.pre_scale)
         elif args.scale_stress > 0:
@@ -1126,6 +1439,12 @@ def run_all(report, app, out, profile_id, env):
         verify_settings(report, report.scenario(f"C · 系统缩放 {percent}% · 设置窗口"), app, out / f"C-{percent}-settings")
         app.kill()
         set_scale(start_scale)
+
+    # ── D：运行中重启资源管理器（任务栏重建）──
+    print("\n== D · 运行中重启资源管理器", flush=True)
+    app.launch(profile_id, "top-right")
+    verify_explorer_restart(report, report.scenario("D · 运行中重启资源管理器 · top-right（不重启程序）"), app, out / "D-explorer-restart", False)
+    app.kill()
 
 
 def write_summary(out, env, report, failed):
