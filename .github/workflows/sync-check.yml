@@ -1,0 +1,55 @@
+name: Sync check
+
+# 每周自动跑一次 scripts/sync-assets.mjs：上游出了新文明 / 新旗帜 / 新地图，就把改动推到
+# auto/sync-assets 分支并提醒你。旗帜、颜色、英文名都已填好，只差中文名。
+#
+# 提醒方式：
+#   - 仓库允许 Actions 建 PR 时：直接开 PR。
+#     （Settings → Actions → General → Allow GitHub Actions to create and approve pull requests）
+#   - 不允许时（GitHub 默认）：开一个 Issue，里面有一键建 PR 的链接。
+#
+# 中文名怎么补：在 PR 的 Files changed 里直接编辑 src/data.js，把空的 "cn":"" / "地图名":"" 填上再合并。
+# 不想翻译就直接合并：留空的条目横幅显示英文名，之后不会再重复提醒。
+#
+# 这个流程只改数据、不发版。合并后要让用户拿到，还是照旧改版本号、推 v* 标签。
+on:
+  schedule:
+    - cron: "17 3 * * 1" # 每周一 UTC 03:17 = 北京时间 11:17
+  workflow_dispatch:
+
+permissions:
+  contents: write # 推 auto/sync-assets 分支
+  pull-requests: write
+  issues: write
+  actions: write # 保活：重新启用本 workflow
+
+concurrency:
+  group: sync-check
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  BRANCH: auto/sync-assets
+  TITLE: "同步上游：有新文明 / 新素材 / 新地图待处理"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # 公开仓库 60 天没有活动，GitHub 会自动停用定时任务。这个仓库经常几个月不动，
+      # 所以每次运行都通过 API 把自己重新启用一遍来重置计时。失败不影响后面的同步。
+      - name: Keep the schedule alive
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-check.yml/enable"
+
+      - name: Sync from upstream
+        shell: bash
+        run: |
+          node --version
+          node scripts/sync-assets.mjs | tee "$RUNNER_TEMP/sync.log"
+
+      - name: Push branch and notify
+        shell: bash
+        run: bash .github/scripts/sync-notify.sh "$RUNNER_TEMP/sync.log"
