@@ -186,6 +186,8 @@ fn create_overlay(app: &AppHandle, cfg: &Config) {
         .build()
     {
         win.set_ignore_cursor_events(true).ok();
+        #[cfg(windows)]
+        taskbar_guard::install(&win, true);
     }
 }
 
@@ -206,6 +208,10 @@ fn open_settings(app: &AppHandle) {
         .visible(false) // 先隐藏，内容就绪后由 fit_settings 显示，避免白屏闪烁
         .build()
         .ok();
+    #[cfg(windows)]
+    if let Some(w) = app.get_webview_window("settings") {
+        taskbar_guard::install(&w, false);
+    }
 }
 
 // 显示 / 隐藏横幅（托盘菜单与全局热键共用）。
@@ -777,6 +783,69 @@ fn open_diagnostics(app: &AppHandle) {
                 .ok();
         }
     });
+}
+
+// ── 绕开 tao 在「任务栏重建」时的死锁（仅 Windows）──
+// 系统重建任务栏时（资源管理器重启；Win10 一代内核上，登录后第一次把缩放改到 150% 也会）会向所有顶层窗口
+// 广播 "TaskbarCreated"。tao 0.35 处理这条消息时拿着窗口状态锁去调任务栏接口（ITaskbarList::DeleteTab），
+// 这个调用内部会派发消息；恰好有主题更新在排队时，系统会重入窗口过程发 WM_WINDOWPOSCHANGING，
+// tao 在那里再去拿同一把锁 —— 主线程自己等自己，永久卡死：横幅还在画，但托盘、热键、设置窗口全部没反应。
+// 云端 Windows Server 2022 上抓到的主线程调用栈就是这条路径，v1.3.0 同样如此。tao 上游新版本已改成先放锁再调用。
+// 做法：给窗口再挂一层窗口过程，抢在 tao 之前把这条消息截下来，不交给它；
+// 需要从任务栏隐藏的窗口（横幅）改为稍后在事件循环里重新声明一次（那条路径不拿着锁调用，是安全的）。
+// tao 升级到带修复的版本后这一段可以删掉。
+#[cfg(windows)]
+mod taskbar_guard {
+    use std::sync::OnceLock;
+    use tauri::{AppHandle, Manager, WebviewWindow};
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NCDESTROY};
+
+    static APP: OnceLock<AppHandle> = OnceLock::new();
+    static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    const SUBCLASS_ID: usize = 0xA0E4;
+
+    // refdata：这个窗口是否要从任务栏隐藏（非 0 = 是）
+    unsafe extern "system" fn proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        skip_taskbar: usize,
+    ) -> LRESULT {
+        let taskbar_created =
+            *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+        if msg == taskbar_created && taskbar_created != 0 {
+            if skip_taskbar != 0 {
+                if let Some(app) = APP.get() {
+                    let app2 = app.clone();
+                    // 只是排进事件循环，不在这里同步执行
+                    app.run_on_main_thread(move || {
+                        if let Some(win) = app2.get_webview_window("overlay") {
+                            win.set_skip_taskbar(true).ok();
+                        }
+                    })
+                    .ok();
+                }
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_NCDESTROY {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS_ID) };
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    // 必须在创建窗口的线程（主线程）上调用；后挂的窗口过程先被调用，所以能抢在 tao 前面
+    pub fn install(win: &WebviewWindow, skip_taskbar: bool) {
+        APP.get_or_init(|| win.app_handle().clone());
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = unsafe { SetWindowSubclass(hwnd, Some(proc), SUBCLASS_ID, skip_taskbar as usize) };
+        }
+    }
 }
 
 // ── WebView2 运行时检查（仅 Windows）──
