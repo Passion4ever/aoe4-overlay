@@ -82,6 +82,8 @@ struct AppState {
     update: Mutex<Option<UpdateInfo>>,
     update_item: Mutex<Option<MenuItem<Wry>>>,
     monitor: Mutex<String>,  // 当前配置的目标显示器名（空 = 主显示器），fit_overlay 定位用
+    last_fit: Mutex<serde_json::Value>, // 前端最近一次贴合请求的参数与结果，仅供「诊断信息」输出
+    fit_count: Mutex<u64>,
 }
 
 // ── 显示器 ──
@@ -208,11 +210,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let update_item = MenuItem::with_id(app, "update", "（已是最新）", false, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "显示 / 隐藏", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+    let diag = MenuItem::with_id(app, "diag", "诊断信息", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = MenuBuilder::new(app)
         .item(&update_item)
         .item(&toggle)
         .item(&settings)
+        .item(&diag)
         .item(&quit)
         .build()?;
 
@@ -230,6 +234,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => toggle_overlay(app),
             "settings" => open_settings(app),
+            "diag" => open_diagnostics(app),
             "quit" => app.exit(0),
             "update" => {
                 if let Some(u) = app.state::<AppState>().update.lock().unwrap().clone() {
@@ -476,8 +481,29 @@ fn fit_settings(app: AppHandle, width: f64, height: f64, vw: f64, vh: f64) {
 //
 // 返回值：这次是否动了窗口。动了的话视口要过一会儿才跟上，前端会稍后再调一次核对，直到返回 false。
 #[tauri::command]
-fn fit_overlay(app: AppHandle, width: f64, height: f64, align: String, vw: f64, vh: f64) -> bool {
-    fit_overlay_window(&app, width, height, &align, vw, vh)
+fn fit_overlay(
+    app: AppHandle,
+    width: f64,
+    height: f64,
+    align: String,
+    vw: f64,
+    vh: f64,
+    dpr: f64,
+) -> bool {
+    let changed = fit_overlay_window(&app, width, height, &align, vw, vh);
+    let st = app.state::<AppState>();
+    let count = {
+        let mut c = st.fit_count.lock().unwrap();
+        *c += 1;
+        *c
+    };
+    *st.last_fit.lock().unwrap() = serde_json::json!({
+        "count": count, "changed": changed, "align": align,
+        "bar": { "width": width, "height": height },
+        "viewport": { "width": vw, "height": vh },
+        "dpr": dpr,
+    });
+    changed
 }
 
 fn fit_overlay_window(app: &AppHandle, width: f64, height: f64, align: &str, vw: f64, vh: f64) -> bool {
@@ -528,10 +554,166 @@ fn fit_overlay_window(app: &AppHandle, width: f64, height: f64, align: &str, vw:
     changed
 }
 
+// ── 诊断信息 ──
+// 把显示器布局、缩放、窗口实际矩形、WebView2 版本写进配置目录下的 diagnostics.txt 并打开。
+// 兼容性问题多半只在别人的机器上出现，有这份文本才知道那台机器上各个数是多少。
+fn diagnostics(app: &AppHandle) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let st = app.state::<AppState>();
+    let _ = writeln!(s, "AoE4 Overlay v{}", app.package_info().version);
+    let _ = writeln!(
+        s,
+        "系统: {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(
+        s,
+        "WebView: {}",
+        tauri::webview_version().unwrap_or_else(|e| format!("未检测到 ({e})"))
+    );
+    let cfg = load_config(app);
+    let _ = writeln!(
+        s,
+        "配置: position={} zoom={} opacity={} hotkey={:?} badge={} monitor={:?}",
+        cfg.position, cfg.zoom, cfg.opacity, cfg.hotkey, cfg.badge_style, cfg.monitor
+    );
+    let _ = writeln!(s, "\n[显示器]（坐标与尺寸均为物理像素）");
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned());
+    for m in app.available_monitors().unwrap_or_default() {
+        let wa = m.work_area();
+        let _ = writeln!(
+            s,
+            "{:?}{} 位置=({},{}) 尺寸={}x{} 工作区=({},{}) {}x{} 缩放={}",
+            m.name(),
+            if m.name() == primary.as_ref() { " [主]" } else { "" },
+            m.position().x,
+            m.position().y,
+            m.size().width,
+            m.size().height,
+            wa.position.x,
+            wa.position.y,
+            wa.size.width,
+            wa.size.height,
+            m.scale_factor()
+        );
+    }
+    let _ = writeln!(
+        s,
+        "横幅目标显示器: {:?}",
+        target_monitor(app).and_then(|m| m.name().cloned())
+    );
+    for label in ["overlay", "settings"] {
+        let _ = writeln!(s, "\n[{label} 窗口]");
+        let Some(w) = app.get_webview_window(label) else {
+            let _ = writeln!(s, "未创建");
+            continue;
+        };
+        let _ = writeln!(
+            s,
+            "可见={:?} 缩放因子={:?}\n客户区={:?}\n外框={:?} 外框位置={:?}\n所在显示器={:?}",
+            w.is_visible().ok(),
+            w.scale_factor().ok(),
+            w.inner_size().ok(),
+            w.outer_size().ok(),
+            w.outer_position().ok(),
+            w.current_monitor()
+                .ok()
+                .flatten()
+                .and_then(|m| m.name().cloned())
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\n[横幅最近一次贴合请求]（bar / viewport 为 CSS 像素）\n{}",
+        st.last_fit.lock().unwrap()
+    );
+    s
+}
+
+// 同一份信息的结构化版本，给自动化测试读。
+fn diagnostics_json(app: &AppHandle) -> serde_json::Value {
+    use serde_json::json;
+    let mon_json = |m: &Monitor| {
+        let wa = m.work_area();
+        json!({
+            "name": m.name(),
+            "x": m.position().x, "y": m.position().y,
+            "width": m.size().width, "height": m.size().height,
+            "work_area": { "x": wa.position.x, "y": wa.position.y,
+                           "width": wa.size.width, "height": wa.size.height },
+            "scale": m.scale_factor(),
+        })
+    };
+    let win_json = |label: &str| match app.get_webview_window(label) {
+        None => json!(null),
+        Some(w) => {
+            let inner = w.inner_size().ok();
+            let outer = w.outer_size().ok();
+            let pos = w.outer_position().ok();
+            let ipos = w.inner_position().ok();
+            json!({
+                "visible": w.is_visible().ok(),
+                "scale_factor": w.scale_factor().ok(),
+                "inner": inner.map(|s| json!({ "width": s.width, "height": s.height })),
+                "outer": outer.map(|s| json!({ "width": s.width, "height": s.height })),
+                "outer_position": pos.map(|p| json!({ "x": p.x, "y": p.y })),
+                "inner_position": ipos.map(|p| json!({ "x": p.x, "y": p.y })),
+                "monitor": w.current_monitor().ok().flatten().and_then(|m| m.name().cloned()),
+            })
+        }
+    };
+    json!({
+        "version": app.package_info().version.to_string(),
+        "webview": tauri::webview_version().ok(),
+        "config": load_config(app),
+        "monitors": app.available_monitors().unwrap_or_default().iter().map(mon_json).collect::<Vec<_>>(),
+        "primary_monitor": app.primary_monitor().ok().flatten().and_then(|m| m.name().cloned()),
+        "target_monitor": target_monitor(app).as_ref().map(mon_json),
+        "overlay": win_json("overlay"),
+        "settings": win_json("settings"),
+        "last_fit": app.state::<AppState>().last_fit.lock().unwrap().clone(),
+    })
+}
+
+// 无人值守导出：`AoE4Overlay.exe --dump-diagnostics <目录>`。
+// 程序是单实例的，这条命令会被转交给正在运行的那个实例，由它把当前状态写成
+// <目录>/diagnostics.txt 和 diagnostics.json（先写临时文件再改名，读的一方不会读到半截）。
+fn dump_diagnostics(app: &AppHandle, dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).ok();
+    std::fs::write(dir.join("diagnostics.txt"), diagnostics(app)).ok();
+    let tmp = dir.join("diagnostics.json.tmp");
+    let json = serde_json::to_string_pretty(&diagnostics_json(app)).unwrap_or_default();
+    if std::fs::write(&tmp, json).is_ok() {
+        std::fs::rename(&tmp, dir.join("diagnostics.json")).ok();
+    }
+}
+
+fn open_diagnostics(app: &AppHandle) {
+    let path = config_path(app).with_file_name("diagnostics.txt");
+    if std::fs::write(&path, diagnostics(app)).is_ok() {
+        app.opener()
+            .open_path(path.to_string_lossy(), None::<&str>)
+            .ok();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            // 再次启动时带了 --dump-diagnostics <目录>：只导出诊断信息，不弹设置窗口
+            if let Some(i) = argv.iter().position(|a| a == "--dump-diagnostics") {
+                if let Some(dir) = argv.get(i + 1) {
+                    dump_diagnostics(app, &std::path::Path::new(&cwd).join(dir));
+                }
+                return;
+            }
             open_settings(app);
         }))
         .plugin(tauri_plugin_opener::init())
