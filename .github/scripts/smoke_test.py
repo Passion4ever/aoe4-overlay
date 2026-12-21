@@ -14,6 +14,7 @@
 B、C 依赖 runner 的虚拟显示器是否支持，改不了就如实记为「跳过」，不算失败。
 
 用法：python smoke_test.py --exe <exe 路径> --out <输出目录>
+      加 --external-only 时只用 2、3 两个来源判断横幅有没有画出来，可以拿去测没有诊断导出的旧版本（对照实验）。
 任何一条断言不成立时以退出码 1 结束；证据文件无论成败都会写出来。
 """
 import argparse
@@ -339,6 +340,17 @@ class Report:
         return [(s["name"], c) for s in self.scenarios for c in s["checks"] if not c["ok"]]
 
 
+def guarded(fn):
+    """让一个场景里的脚本异常只算这个场景失败，后面的场景照常跑。"""
+    def wrapper(report, s, *args, **kwargs):
+        try:
+            return fn(report, s, *args, **kwargs)
+        except Exception:  # noqa: BLE001
+            report.check(s, "本场景的检查完整执行", False, traceback.format_exc())
+            return None, None
+    return wrapper
+
+
 def alignment_error(position, client, mon):
     """可见横幅（客户区）相对显示器的贴边误差，物理像素。0 表示完全符合预期。"""
     left_gap = client["left"] - mon["left"]
@@ -383,6 +395,7 @@ def wait_for(app, dest, position, timeout, need_scale=None):
     return diag, win, round(time.time() - t0, 1)
 
 
+@guarded
 def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=None):
     """采集一份完整证据并做全部断言。base 是同一显示模式下程序没运行时的截图（可为 None，稍后补）。"""
     dest = Path(dest)
@@ -452,6 +465,7 @@ def verify_overlay(report, s, app, dest, position, base, timeout=90, need_scale=
     return shot, win
 
 
+@guarded
 def verify_pixels(report, s, dest, shot, base, win):
     """用截图差异确认横幅真的画出来了，而且就画在窗口客户区里。"""
     client = win["client"]
@@ -483,6 +497,7 @@ def verify_pixels(report, s, dest, shot, base, win):
         s["facts"]["更远处的明显差异（像素数，应接近 0）"] = st.get("far_pixels")
 
 
+@guarded
 def verify_settings(report, s, app, dest):
     """设置窗口：能打开、完整落在工作区内。"""
     dest = Path(dest)
@@ -525,6 +540,7 @@ def verify_settings(report, s, app, dest):
     time.sleep(1.0)
 
 
+@guarded
 def verify_remote_data(report, s, app, dest):
     """在线数据：在真实的 Tauri + WebView2 页面里，各数据源到底读不读得到。
 
@@ -561,6 +577,70 @@ def verify_remote_data(report, s, app, dest):
     C(s, "启动时已把在线数据存进本机缓存（rev 非空）", bool(cache.get("rev")), cache)
 
 
+@guarded
+def verify_external(report, s, app, dest, base, timeout=90):
+    """只靠外部查询判断横幅有没有画出来：不调用程序的任何诊断功能，所以旧版本也能用同一把尺子量。
+
+    两条判据：窗口客户区离开了启动时的占位大小（600x140 逻辑像素）；截图里客户区确实有内容。
+    """
+    dest = Path(dest)
+    mon = primary_monitor()
+    scale = mon["dpi"] / 96
+    placeholder = (round(600 * scale), round(140 * scale))
+    t0, win, last, same, history = time.time(), None, None, 0, []
+    while time.time() - t0 < timeout and app.alive():
+        win = window_info(OVERLAY_TITLE)
+        if win:
+            size = (win["client"]["width"], win["client"]["height"])
+            if not history or history[-1][1] != list(size):
+                history.append([round(time.time() - t0, 1), list(size)])
+            same = same + 1 if size == last else 1
+            last = size
+            if same >= 3 and size != placeholder:
+                break
+        time.sleep(1.5)
+    time.sleep(1.0)
+    shot = grab()
+    shot.save(dest / "screen.png")
+    (dest / "win32.json").write_text(json.dumps({"overlay": win, "primary": mon}, ensure_ascii=False, indent=2), encoding="utf-8")
+    C = report.check
+    C(s, "进程仍在运行", app.alive())
+    C(s, "横幅窗口存在", win is not None)
+    if not win:
+        return shot, win
+    client = win["client"]
+    s["facts"].update({
+        "等待秒数": round(time.time() - t0, 1), "显示器": f'{mon["monitor"]["width"]}x{mon["monitor"]["height"]} @ {mon["scale_percent"]}%',
+        "客户区": f'({client["left"]},{client["top"]}) {client["width"]}x{client["height"]}',
+        "启动时的占位大小": f"{placeholder[0]}x{placeholder[1]}", "客户区大小变化过程（秒, 大小）": history,
+    })
+    C(s, "窗口可见", win["visible"] and not win["minimized"] and not win["cloaked"])
+    C(s, "窗口离开了启动时的占位大小（前端做过贴合）", (client["width"], client["height"]) != placeholder, s["facts"]["客户区"])
+    st = diff_stats(shot, base, client, max(2, round(scale * 2)))
+    s["facts"]["截图差异"] = st
+    pad = 14
+    crop = shot.crop((max(client["left"] - pad, 0), max(client["top"] - pad, 0),
+                      min(client["right"] + pad, shot.width), min(client["bottom"] + pad, shot.height)))
+    crop.resize((crop.width * 3, crop.height * 3), Image.NEAREST).save(dest / "banner_x3.png")
+    C(s, "截图里横幅区域确实有内容", st.get("strong_bbox") is not None and st.get("coverage_in_client", 0) >= 0.5,
+      f'客户区内变化像素占比 {st.get("coverage_in_client")}')
+    return shot, win
+
+
+def run_external(report, app, out, profile_id):
+    """对照实验用：三种对齐各启动一次，只做外部检查。"""
+    base = grab()
+    base.save(out / "baseline.png")
+    for position in ("top-center", "top-left", "top-right"):
+        print(f"\n== 外部检查 · {position}", flush=True)
+        s = report.scenario(f"只做外部检查 · {position}")
+        d = out / f"external-{position}"
+        d.mkdir(exist_ok=True)
+        app.launch(profile_id, position)
+        verify_external(report, s, app, d, base)
+        app.kill()
+
+
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 def probe_api(profile_id):
     """脚本自己请求一次「最近一局」接口，只返回结果概要（状态码 / 错误）。"""
@@ -595,6 +675,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--external-only", action="store_true",
+                    help="只靠窗口矩形和截图判断横幅有没有画出来，不用程序的诊断导出（用来测没有这个功能的旧版本）")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -615,7 +697,11 @@ def main():
 
     app = App(args.exe, out)
     try:
-        run_all(report, app, out, profile_id, env)
+        if args.external_only:
+            env["模式"] = "只做外部检查"
+            run_external(report, app, out, profile_id)
+        else:
+            run_all(report, app, out, profile_id, env)
     except Exception:
         s = report.scenario("脚本异常")
         report.check(s, "测试脚本运行完整", False, traceback.format_exc())
@@ -675,7 +761,7 @@ def run_all(report, app, out, profile_id, env):
             app.kill()
             base = grab()
             base.save(out / "B-baseline.png")
-            if win:
+            if win and shot:
                 verify_pixels(report, s, d, shot, base, win)
             print("\n== B · 新分辨率下重新启动（整体缩放 100%）", flush=True)
             s2 = report.scenario("B · 新分辨率 · top-center · 整体缩放 100%")
@@ -711,7 +797,7 @@ def run_all(report, app, out, profile_id, env):
         app.kill()
         base_c = grab()
         base_c.save(out / f"C-{percent}-baseline.png")
-        if win:
+        if win and shot:
             verify_pixels(report, s, d, shot, base_c, win)
         live_client = win["client"] if win else None
         for position in ("top-center", "top-left", "top-right"):
@@ -741,6 +827,8 @@ def write_summary(out, env, report, failed):
     lines.append(f"- 初始显示：{disp['monitor']['width']}x{disp['monitor']['height']} @ {disp['scale_percent']}%")
     lines.append(f"- 测试用玩家（aoe4world 排行榜公开数据）：{env['测试用玩家']['profile_id']} {env['测试用玩家']['name']}")
     total = sum(len(s["checks"]) for s in report.scenarios)
+    if env.get("模式"):
+        lines.append(f"- 模式：{env['模式']}")
     lines.append(f"- 断言：共 {total} 条，失败 {len(failed)} 条")
     lines.append("")
     for s in report.scenarios:
