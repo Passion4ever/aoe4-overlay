@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -692,6 +693,8 @@ def run_external(report, app, out, profile_id):
         app.kill()
 
     # 运行中改系统缩放后，程序主线程还在不在处理消息（顺序与完整测试一致：先 150% 再 125%）
+    if current_mode() != (1920, 1080) and (1920, 1080) in list_modes():
+        set_resolution(1920, 1080)  # 1024x768 下系统不允许 150%
     start_scale = primary_monitor()["scale_percent"]
     for percent in (150, 125):
         if percent == start_scale:
@@ -731,6 +734,110 @@ def watch_scale_change(report, s, app, percent):
                  f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
     report.check(s, "进程仍在运行", app.alive())
     return None, win
+
+
+class Pinger:
+    """后台线程：每 0.5 秒探一次程序主线程有没有在处理消息，用来看某个操作期间它是不是卡住了。"""
+    def __init__(self, hwnd):
+        self.hwnd, self.samples, self._stop = hwnd, [], threading.Event()
+        self._t0 = time.time()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.samples.append((round(time.time() - self._t0, 1), responsive(self.hwnd, 1000)))
+            self._stop.wait(0.5)
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=5)
+        return self.samples
+
+
+@guarded
+def stress_once(report, s, app, dest, percent, external):
+    """运行中把系统缩放改掉，然后马上向程序发请求，看它还响不响应。
+
+    三种互相独立的外部证据：主线程对窗口消息有没有响应；再启动一次 exe（单实例机制把请求转给
+    正在运行的实例）后设置窗口有没有出现；有诊断导出功能的版本再加一条导出是否成功。
+    """
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    win = None
+    if external:
+        for _ in range(40):
+            win = window_info(OVERLAY_TITLE)
+            if win:
+                break
+            time.sleep(0.5)
+        time.sleep(10)
+    else:
+        _, win, _ = wait_for(app, dest / "before", "top-right", 60)
+    C = report.check
+    C(s, "横幅窗口存在", win is not None)
+    if not win:
+        return None, None
+    C(s, "改缩放前主线程有响应", responsive(win["hwnd"]))
+    ok, why = set_scale(percent)
+    s["facts"]["缩放变化"] = why
+    if not ok:
+        s["skipped"] = f"改缩放未生效：{why}"
+        return None, None
+    pinger = Pinger(win["hwnd"])
+    if not external:
+        t0 = time.time()
+        diag = app.dump(dest)
+        s["facts"]["导出用时（秒）"] = round(time.time() - t0, 1)
+        C(s, "改缩放后立刻导出诊断信息成功", diag is not None, "" if diag else app.dump_error)
+        if diag is None:
+            time.sleep(10)
+            s["facts"]["10 秒后再导出一次"] = "成功" if app.dump(dest) else f"仍失败：{app.dump_error}"
+    # 再启动一次 exe：正常情况下它把请求转给正在运行的实例后立刻退出，设置窗口随即出现
+    second = subprocess.Popen([app.exe])
+    t0, shown = time.time(), None
+    while time.time() - t0 < 25:
+        sw = window_info(SETTINGS_TITLE)
+        if sw and sw["visible"]:
+            shown = round(time.time() - t0, 1)
+            break
+        time.sleep(0.5)
+    time.sleep(1.0)
+    exited = second.poll() is not None
+    s["facts"]["再次启动 exe 后设置窗口出现用时（秒）"] = shown
+    s["facts"]["转交请求的第二个进程是否已退出"] = exited
+    C(s, "再次启动 exe 后设置窗口出现（程序在响应外部请求）", shown is not None)
+    samples = pinger.stop()
+    s["facts"]["这期间主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(samples)
+    C(s, "改缩放后程序主线程一直在处理消息（没有卡死）", bool(samples) and all(v for _, v in samples),
+      f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
+    C(s, "进程仍在运行", app.alive())
+    grab().save(dest / "screen.png")
+    if not exited:
+        second.kill()
+    sw = window_info(SETTINGS_TITLE)
+    if sw:
+        user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
+    return None, win
+
+
+def run_scale_stress(report, app, out, profile_id, rounds, external):
+    """专门重复「运行中改系统缩放」这一步，用来抓偶发的无响应。"""
+    if current_mode() != (1920, 1080) and (1920, 1080) in list_modes():
+        set_resolution(1920, 1080)  # 1024x768 下系统不允许 150%
+    start_scale = primary_monitor()["scale_percent"]
+    for i in range(1, rounds + 1):
+        for percent in (150, 125):
+            if percent == start_scale:
+                continue
+            print(f"\n== 压力 · 第 {i} 轮 · 运行中把系统缩放改成 {percent}%", flush=True)
+            s = report.scenario(f"压力 · 第 {i} 轮 · 运行中改系统缩放 {start_scale}% → {percent}%")
+            app.launch(profile_id, "top-right")
+            stress_once(report, s, app, out / f"stress-{i}-{percent}", percent, external)
+            if s["skipped"]:
+                print("  跳过:", s["skipped"], flush=True)
+            app.kill()
+            set_scale(start_scale)
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
@@ -773,6 +880,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--external-only", action="store_true",
                     help="只靠窗口矩形和截图判断横幅有没有画出来，不用程序的诊断导出（用来测没有这个功能的旧版本）")
+    ap.add_argument("--scale-stress", type=int, default=0, metavar="N",
+                    help="只做一件事：把「运行中改系统缩放后程序是否还响应」重复 N 轮（每轮 150% 和 125% 各一次）")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -793,7 +902,10 @@ def main():
 
     app = App(args.exe, out)
     try:
-        if args.external_only:
+        if args.scale_stress > 0:
+            env["模式"] = f"运行中改缩放压力测试 {args.scale_stress} 轮" + ("（只做外部检查）" if args.external_only else "")
+            run_scale_stress(report, app, out, profile_id, args.scale_stress, args.external_only)
+        elif args.external_only:
             env["模式"] = "只做外部检查"
             run_external(report, app, out, profile_id)
         else:

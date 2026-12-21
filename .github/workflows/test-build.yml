@@ -26,6 +26,10 @@ on:
         description: 对照实验：填一个旧版本的标签（如 v1.3.0），把它也编出来只做外部检查；留空则不做
         type: string
         default: ""
+      stress:
+        description: 压力测试：把「运行中改系统缩放后程序是否还响应」重复这么多轮（0 = 不做），用来抓偶发问题
+        type: string
+        default: "0"
 
 jobs:
   build:
@@ -90,6 +94,13 @@ jobs:
           $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
           python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out
 
+      - name: Scale-change stress
+        if: ${{ always() && inputs.stress != '0' }}
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out/stress --scale-stress ${{ inputs.stress }}
+
       # 不管成败都把证据传上来：失败时更需要看截图
       - uses: actions/upload-artifact@v7
         if: always()
@@ -137,7 +148,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
     steps:
@@ -156,6 +167,13 @@ jobs:
         run: |
           $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
           python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out --external-only
+
+      - name: Scale-change stress
+        if: ${{ always() && inputs.stress != '0' }}
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out/stress --external-only --scale-stress ${{ inputs.stress }}
 
       - uses: actions/upload-artifact@v7
         if: always()
