@@ -12,3 +12,6 @@ icon_src.png
 Thumbs.db
 .vscode/
 .idea/
+
+# scripts/build-data.mjs 的本地输出
+dist-data/
