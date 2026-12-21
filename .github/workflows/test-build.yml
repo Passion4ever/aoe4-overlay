@@ -9,12 +9,41 @@ name: Test build
 # 编完后在该次运行页面底部的 Artifacts 下载 zip，解压出 exe 拿到 Windows 上双击。
 #
 # 注意：测试版和正式版是同一个应用（单实例 + 共用配置），测试前先从托盘退出正在运行的正式版。
+#
+# 冒烟测试（默认开）：编完后在云端的 Windows 机器上真的把 exe 跑起来 —— 预先写好配置、启动、
+# 等横幅渲染，然后检查窗口位置 / 大小 / 可见性并截图。分别在 windows-2022（与 Win10 同一代内核）
+# 和 windows-2025（与 Win11 同一代内核）上各跑一遍。截图和诊断信息在 Artifacts 里的 smoke-* 压缩包，
+# 逐条检查结果直接显示在运行页面的 Summary 里。脚本：.github/scripts/smoke_test.py
+# 云端机器只有一块虚拟显示器、没有游戏，所以多显示器和「盖在全屏游戏上」测不到。
 on:
   workflow_dispatch:
+    inputs:
+      smoke:
+        description: 编完后在云端 Windows 上跑冒烟测试
+        type: boolean
+        default: true
+      baseline:
+        description: 对照实验：填一个旧版本的标签（如 v1.3.0），把它也编出来只做外部检查；留空则不做
+        type: string
+        default: ""
+      stress:
+        description: 压力测试：填轮数（0 = 不做）。只重复「切分辨率 → 启动 → 运行中改系统缩放」，不跑常规冒烟，用来抓偶发的无响应
+        type: string
+        default: "0"
+      first_scale:
+        description: 多机并行：开一批全新的 windows-2022，每台只做一次「启动 → 第一次把系统缩放切到 150%」，当前分支和 baseline 各一批（必须同时填 baseline）
+        type: boolean
+        default: false
+      race:
+        description: 重复多少轮「关掉设置窗口 → 紧接着再向程序发请求」，看程序会不会退出，并收集崩溃转储；0 = 不做（要同时填 baseline）
+        type: string
+        default: "0"
 
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
     steps:
       - uses: actions/checkout@v7
 
@@ -43,4 +72,265 @@ jobs:
           name: ${{ steps.name.outputs.name }}
           path: ${{ steps.name.outputs.name }}.exe
           if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    if: ${{ inputs.smoke }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: app
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check pillow
+
+      - name: Run smoke test
+        if: ${{ inputs.stress == '0' }}
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out
+
+      - name: Scale-change stress
+        if: ${{ always() && inputs.stress != '0' }}
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out/stress --scale-stress ${{ inputs.stress }}
+
+      # 不管成败都把证据传上来：失败时更需要看截图
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-${{ matrix.os }}
+          path: smoke-out
+          retention-days: 14
+
+  # 对照实验：把指定的旧版本也编出来，在同样的两台机器上只做「外部检查」
+  # （窗口有没有离开启动时的占位大小、截图里有没有内容），用来分清一个问题是旧版本就有还是新改动引入的。
+  # 测试脚本始终用当前分支的；旧版本只提供 exe。
+  baseline-build:
+    if: ${{ inputs.baseline != '' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.baseline }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Build portable exe
+        working-directory: src-tauri
+        run: cargo build --release
+
+      - name: Name the exe
+        shell: bash
+        run: cp src-tauri/target/release/aoe4-overlay.exe "AoE4Overlay-baseline.exe"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: baseline-exe
+          path: AoE4Overlay-baseline.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  baseline-smoke:
+    if: ${{ !inputs.first_scale }}
+    needs: baseline-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: baseline-exe
+          path: app
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check pillow
+
+      - name: Run external-only checks
+        if: ${{ inputs.stress == '0' }}
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out --external-only
+
+      - name: Scale-change stress
+        if: ${{ always() && inputs.stress != '0' }}
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out/stress --external-only --scale-stress ${{ inputs.stress }}
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: baseline-smoke-${{ matrix.os }}
+          path: smoke-out
+          retention-days: 14
+
+  # 「登录后第一次把缩放切到 150%」这件事每台机器只有一次机会，所以用矩阵开一批全新机器并行做，
+  # 当前分支和 baseline 各一批，统计各自卡死了几台。9 号及以后的机器先切 125% 再切 150%，用来验证「第一次」这个条件。
+  first-scale:
+    if: ${{ inputs.first_scale && inputs.baseline != '' }}
+    needs: [build, baseline-build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        target: [branch, baseline]
+        exclude:   # baseline 只留 6 台直接切、2 台先切 125% 的
+          - { target: baseline, machine: 7 }
+          - { target: baseline, machine: 8 }
+          - { target: baseline, machine: 11 }
+          - { target: baseline, machine: 12 }
+          - { target: baseline, machine: 13 }
+          - { target: baseline, machine: 14 }
+          - { target: baseline, machine: 15 }
+          - { target: baseline, machine: 16 }
+        include:
+          - { os: windows-2025, machine: 1, target: branch }
+          - { os: windows-2025, machine: 1, target: baseline }
+    name: first-scale (${{ matrix.os }}, ${{ matrix.target }}, ${{ matrix.machine }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.target == 'branch' && needs.build.outputs.name || 'baseline-exe' }}
+          path: app
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check pillow
+
+      - name: Keep crash dumps
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force smoke-out\crash | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Force $key | Out-Null
+          Set-ItemProperty $key DumpFolder (Resolve-Path smoke-out\crash).Path -Type ExpandString
+          Set-ItemProperty $key DumpType 1 -Type DWord
+          Set-ItemProperty $key DumpCount 5 -Type DWord
+
+      - name: First scale change
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out --first-scale ${{ matrix.target == 'baseline' && '--external-only' || '' }} ${{ matrix.machine >= 9 && '--pre-scale 125' || '' }}
+
+      - name: Crash evidence
+        if: always()
+        shell: pwsh
+        run: |
+          Start-Sleep 5
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2 } -MaxEvents 40 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'AoE4' } |
+            ForEach-Object { "==== $($_.TimeCreated.ToString('o')) $($_.ProviderName) $($_.Id)`n$($_.Message)`n" } |
+            Out-File smoke-out\crash\events.txt -Encoding utf8
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Get-ChildItem smoke-out\crash -Filter *.dmp -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object {
+            & $cdb -z $_.FullName -y 'srv*C:\symcache*https://msdl.microsoft.com/download/symbols' -c '.lines -d; .ecxr; kn 60; ~* k 12; q' 2>&1 |
+              Out-File "smoke-out\crash\$($_.BaseName).txt" -Encoding utf8
+          }
+          Get-ChildItem smoke-out\crash | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: first-scale-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.machine }}
+          path: smoke-out
+          retention-days: 14
+
+  # 「设置窗口正在关闭时又来了一个请求」这个时间点上程序是否会退出。打开系统的崩溃转储，崩了能拿到调用栈。
+  close-race:
+    if: ${{ inputs.race != '0' && inputs.baseline != '' }}
+    needs: [build, baseline-build]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        target: [branch, baseline]
+    name: close-race (${{ matrix.os }}, ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.target == 'branch' && needs.build.outputs.name || 'baseline-exe' }}
+          path: app
+
+      - name: Install Pillow
+        run: python -m pip install --disable-pip-version-check pillow
+
+      - name: Keep crash dumps
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force smoke-out\crash | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Force $key | Out-Null
+          Set-ItemProperty $key DumpFolder (Resolve-Path smoke-out\crash).Path -Type ExpandString
+          Set-ItemProperty $key DumpType 1 -Type DWord
+          Set-ItemProperty $key DumpCount 5 -Type DWord
+
+      - name: Close race
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
+          python .github/scripts/smoke_test.py --exe "$exe" --out smoke-out --close-race ${{ inputs.race }} ${{ matrix.target == 'baseline' && '--external-only' || '' }}
+
+      - name: Crash evidence
+        if: always()
+        shell: pwsh
+        run: |
+          Start-Sleep 5
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2 } -MaxEvents 40 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'AoE4' } |
+            ForEach-Object { "==== $($_.TimeCreated.ToString('o')) $($_.ProviderName) $($_.Id)`n$($_.Message)`n" } |
+            Out-File smoke-out\crash\events.txt -Encoding utf8
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Get-ChildItem smoke-out\crash -Filter *.dmp -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object {
+            & $cdb -z $_.FullName -y 'srv*C:\symcache*https://msdl.microsoft.com/download/symbols' -c '.lines -d; .ecxr; kn 60; ~* k 12; q' 2>&1 |
+              Out-File "smoke-out\crash\$($_.BaseName).txt" -Encoding utf8
+          }
+          Get-ChildItem smoke-out\crash | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: close-race-${{ matrix.os }}-${{ matrix.target }}
+          path: smoke-out
           retention-days: 14

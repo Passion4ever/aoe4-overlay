@@ -2,13 +2,21 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
+<script>
+  // 页面自检：记下脚本报错、最近一次拉对局的结果等，报给 Rust，随「诊断信息」一起导出。
+  // 放在最前面，后面任何脚本出错（包括语法不被旧版 WebView2 支持）都能记到。
+  window.__health = { stage: 'head', errors: [], fetch: null, paints: 0, fits: 0, send(){} };
+  window.__health.note = (msg) => { const h = window.__health; if (h.errors.length < 8) h.errors.push(String(msg).slice(0, 300)); h.send(); };
+  addEventListener('error', e => __health.note((e.message || 'error') + ' @' + String(e.filename || '').split('/').pop() + ':' + e.lineno));
+  addEventListener('unhandledrejection', e => __health.note('unhandledrejection: ' + (e.reason && e.reason.message || e.reason)));
+</script>
 <script src="data.js"></script>
 <script src="remote-data.js"></script>
 <style>
   *{margin:0;padding:0;box-sizing:border-box;}
   html,body{height:100%;background:transparent;overflow:hidden;}
   body{
-    font-family:'Segoe UI',system-ui,sans-serif; color:#fff;
+    font-family:'Segoe UI','Microsoft YaHei UI','Microsoft YaHei',system-ui,sans-serif; color:#fff;
     -webkit-user-select:none; user-select:none;
     text-shadow:0 1px 2px rgba(0,0,0,.8);
   }
@@ -41,7 +49,7 @@
   .player.right .pinfo{ align-items:flex-end; }
 
   /* 名字行：国旗 + 名字 */
-  .nameline{ display:flex; align-items:center; gap:6px; width:214px; }
+  .nameline{ display:flex; align-items:center; gap:6px; width:214px; } /* 宽度会被 alignCols 按第二行实际宽度加大 */
   .player.right .nameline{ flex-direction:row-reverse; }
   .cflag{ width:18px; height:13px; object-fit:cover; border-radius:2px;
           outline:1px solid rgba(255,255,255,.35); flex:none; }
@@ -50,7 +58,9 @@
   .c-name.win{color:#46d369;} .c-name.loss{color:#f0625b;}
   .player.right .c-name{ text-align:right; }
 
-  /* 第二行顺序：排名 · 分数 · 胜负 · 常用文明，全部定宽上下对齐 */
+  /* 第二行顺序：排名 · 分数 · 胜负 · 常用文明。
+     下面的宽度只是「最小宽度」：内容更长（四位数评分、三位数胜负场、长文明名、换了字体）时列会自动撑开，
+     不再截成省略号；各玩家的同一列由 alignCols() 统一成最宽的那个，保持上下对齐。 */
   .c-meta{ display:flex; gap:6px; font-size:12px; }
   .player.right .c-meta{ flex-direction:row-reverse; }
   .c-meta span{ flex:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -58,10 +68,10 @@
   .m-civs{ text-align:left; }
   .player.right .m-rank,.player.right .m-rating,.player.right .m-record{ text-align:left; }
   .player.right .m-civs{ text-align:right; }
-  .m-rank  { width:48px; color:rgba(255,255,255,.7); }
-  .m-rating{ width:30px; font-weight:600; }
-  .m-record{ width:50px; }
-  .m-civs  { width:78px; color:rgba(255,255,255,.62); }
+  .m-rank  { min-width:48px; color:rgba(255,255,255,.7); }
+  .m-rating{ min-width:30px; font-weight:600; }
+  .m-record{ min-width:50px; }
+  .m-civs  { min-width:78px; color:rgba(255,255,255,.62); }
   .m-record .w{color:#46d369;} .m-record .l{color:#f0625b;}
 </style>
 </head>
@@ -73,7 +83,7 @@
   </div>
 
 <script>
-  const API = (p) => `https://aoe4world.com/api/v0/players/${p}`;
+  const API_BASE = 'https://aoe4world.com/api/v0/';
   // exe 内置的数据（data.js）是底；在线数据（remote-data.js）校验通过后叠加在上面。
   const BUNDLED = { civs: window.CIVS || {}, maps: window.MAP_CN || {} };
   const BUNDLED_FLAGS = new Set(Object.values(BUNDLED.civs).map(c => c.flag)); // exe 里自带的旗帜图
@@ -93,6 +103,41 @@
   };
   let PROFILE = cfg.profileId;
   const invoke = (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) || null;
+  const health = window.__health;
+  health.send = () => {
+    if (!invoke) return;
+    const bar = document.getElementById('bar'), r = bar ? bar.getBoundingClientRect() : {};
+    invoke('report_page', { report: { stage: health.stage, at: Date.now(), origin: location.origin,
+      visibility: document.visibilityState, dpr: window.devicePixelRatio, ua: navigator.userAgent,
+      fetch: health.fetch, paints: health.paints, fits: health.fits, errors: health.errors,
+      bar: { show: !!bar && bar.classList.contains('show'), width: r.width, height: r.height },
+      viewport: { width: window.innerWidth, height: window.innerHeight } } }).catch(()=>{});
+  };
+
+  // 取 aoe4world 的 JSON，取不到返回 null。先由页面直接请求；被拒或出错时改由程序本体代为请求（Rust 端 api_get）。
+  // 为什么需要：aoe4world 按浏览器标识拒绝请求。标识里的 Chrome/Edge 版本太旧（实测 144 及以下，150 及以上正常）
+  // 会被当成伪造标识的爬虫，返回 429；非浏览器的程序标识不受影响。WebView2 能自动更新的机器碰不到，
+  // 更新被禁用的机器（精简版系统、网吧等）上横幅会永远不出现。
+  // 请求次数不变：直连被 429 拒过、或备用通道成功过一次之后，本次运行一直走备用通道，不再每轮先碰一次壁。
+  // hf 是记给诊断信息的（最近一次的状态码 / 错误）。
+  let viaApp = false;
+  async function apiGet(path, hf){
+    if (!viaApp){
+      try{
+        const r = await fetch(API_BASE + path);
+        if (hf) hf.status = r.status;
+        if (r.ok) return await r.json();
+        if (r.status === 429) viaApp = true;
+      }catch(e){ if (hf) hf.error = String(e && e.message || e); }
+    }
+    if (!invoke) return null;
+    try{
+      const d = await invoke('api_get', { path });
+      viaApp = true;
+      if (hf) hf.via = 'app';
+      return d;
+    }catch(e){ if (hf) hf.appError = String(e && e.message || e); return null; }
+  }
 
   function applyCfg(){
     const bar = document.getElementById('bar');
@@ -192,22 +237,56 @@
   // 拉某玩家本赛季最常用的两个文明，返回 slug 数组
   async function topCivs(pid, lb){
     try{
-      const r = await fetch(API(pid)); if(!r.ok) return [];
-      const d = await r.json();
+      const d = await apiGet('players/'+pid); if(!d) return [];
       const arr = ((d.modes||{})[lb]||{}).civilizations || [];
       const top = arr.slice().sort((a,b)=>b.games_count-a.games_count).slice(0,2);
       return top.map(c=>String(c.civilization||''));
     }catch(e){ return []; }
   }
 
-  function fit(){
+  // 把所有玩家的同一列统一成最宽的那个（两侧也取同一宽度，地图名才能保持在正中）。
+  // 量宽度时临时把缩放还原成 1：元素自身带 zoom 时量出来的数在新旧 WebView2 里含义不同，不带 zoom 则没有歧义。
+  // 整个过程同步完成，中间不会被绘制出来。
+  const COLS = ['m-rank','m-rating','m-record','m-civs'];
+  function alignCols(){
+    const bar = document.getElementById('bar');
+    const z = bar.style.zoom; bar.style.zoom = 1;
+    for (const cls of COLS){
+      const els = [...bar.querySelectorAll('.'+cls)];
+      els.forEach(e => e.style.minWidth = '');
+      const w = Math.ceil(Math.max(0, ...els.map(e => e.getBoundingClientRect().width)));
+      if (w) els.forEach(e => e.style.minWidth = w+'px');
+    }
+    // 名字行跟着第二行一起变宽（默认列宽下是 224 → 214，保持原来的观感）
+    bar.querySelectorAll('.pinfo').forEach(p => {
+      const meta = p.querySelector('.c-meta'), nl = p.querySelector('.nameline');
+      if (meta && nl) nl.style.width = Math.max(214, Math.ceil(meta.getBoundingClientRect().width) - 10)+'px';
+    });
+    bar.style.zoom = z;
+  }
+
+  // 让窗口贴合横幅并定位。Rust 端返回「这次有没有动窗口」：
+  // 动了的话视口要过一会儿才跟上（跨到另一块缩放不同的屏时还会被系统再改一次大小），
+  // 所以稍后再核对，直到不再变化；重试次数有上限，不会死循环。
+  const FIT_RETRY_MS = [50, 100, 200, 400, 800];
+  let fitRound = 0, fitTimer = null;
+  function fit(){ fitRound = 0; doFit(); }
+  async function doFit(){
     const bar = document.getElementById('bar');
     const r = bar.getBoundingClientRect();
     const width = Math.ceil(r.width), height = Math.ceil(r.height);
-    // 同时传当前视口 CSS 尺寸：Rust 端按 视口/窗口 比例自校正（本机 WebView2 的 DPI 比例 ≠ 窗口缩放）
-    if (invoke && width > 50)
-      invoke('fit_overlay', { width, height, align: cfg.align,
+    if (!invoke || width <= 50) return;
+    let changed = false;
+    health.fits++;
+    try{
+      // 同时传当前视口 CSS 尺寸：Rust 端按 横幅/视口 的比例换算窗口大小（不依赖任何缩放因子）
+      changed = await invoke('fit_overlay', { width, height, align: cfg.align,
         vw: window.innerWidth, vh: window.innerHeight, dpr: window.devicePixelRatio || 1 });
+    }catch(e){}
+    if (changed && fitRound < FIT_RETRY_MS.length){
+      clearTimeout(fitTimer);
+      fitTimer = setTimeout(doFit, FIT_RETRY_MS[fitRound++]);
+    }
   }
 
   // 用缓存的 lastGame 重绘 DOM（不联网）。换徽章风格/对齐等纯视觉变更走这里。
@@ -220,22 +299,28 @@
     document.getElementById('map').textContent  = mapName(game.map);
     document.getElementById('mode').textContent = (game.kind||'').replace(/_/g,' ');
     document.getElementById('bar').classList.add('show');
+    health.paints++;
+    alignCols();
     requestAnimationFrame(fit);
   }
 
   async function render(){
     if(!PROFILE) return; // 没有 profile id（如直接开网页预览）就不请求
+    const hf = health.fetch = { at: Date.now() }; // 这一轮的结果，供诊断信息用
     try{
-      const resp = await fetch(API(PROFILE)+'/games/last');
-      if(!resp.ok) return;
-      const game = await resp.json();
+      const game = await apiGet('players/'+PROFILE+'/games/last', hf);
+      hf.hasGame = !!(game && game.teams);
       if(!game || !game.teams) return;
       const sig = game.game_id+'|'+game.updated_at;
-      if(sig === lastSig) return; lastSig = sig; civCache = {}; lastGame = game;
+      // 对局没变：只核对一次窗口大小和位置（已对齐时 Rust 端什么都不做）。
+      // 分辨率、缩放比、显示器布局在运行中变了的话，最迟一个轮询周期内自动纠正。
+      if(sig === lastSig){ fit(); return; }
+      lastSig = sig; civCache = {}; lastGame = game;
 
       const lb = game.leaderboard || 'rm_solo';
       const s = sides(game);
       paint();
+      health.send();
 
       // 异步补常用文明（每位玩家一次请求，填好后再贴合一次）
       const all = [...s.left, ...s.right];
@@ -244,13 +329,16 @@
         const el = document.getElementById('civs-'+p.profile_id);
         if (el) el.textContent = topCivText(p.profile_id);
       }));
+      alignCols(); // 常用文明填进来后列宽可能变了
       requestAnimationFrame(fit);
       setTimeout(fit, 250);
       setTimeout(fit, 800);
-    }catch(e){}
+    }catch(e){ hf.error = String(e && e.message || e); }
+    finally{ health.send(); }
   }
 
   applyCfg();
+  health.stage = 'running'; health.send();
   // 先用上次缓存的在线数据（同步、不联网），再去拉最新的；之后每 6 小时刷新一次（程序常驻托盘，可能连开几天）
   const cachedData = RemoteData.loadCache(localStorage);
   if (cachedData) applyRemote(cachedData);
@@ -276,6 +364,35 @@
         if (badgeChanged) paint(); // 换徽章风格：用缓存数据重绘(常用文明从 civCache 即时回填，不联网)
         requestAnimationFrame(fit); setTimeout(fit, 150); setTimeout(fit, 400); // 多调几次让尺寸+定位收敛
       }
+    });
+    // Rust 端在「横幅重新显示」「所在屏缩放比变了」时要求重新贴合
+    window.__TAURI__.event.listen('refit', ()=>{ requestAnimationFrame(fit); });
+    // 视口大小变了就再核对一次。系统缩放改变后 WebView2 要过一会儿才更新视口和 DPR，
+    // 只靠上面那次 refit 会按旧视口算，窗口会偏大几个像素，直到下一个轮询周期才纠正。
+    // 已对齐时 Rust 端什么都不做，所以不会和自己引起的 resize 循环。
+    let resizeTimer = null;
+    window.addEventListener('resize', ()=>{ clearTimeout(resizeTimer); resizeTimer = setTimeout(fit, 120); });
+    // 诊断用：把在线数据的状态报给 Rust。payload 为 true 时把每个数据源各实际读一次（联网），
+    // 否则只报本机缓存。页面来源（Tauri 里是 http://tauri.localhost）也一并报上，跨域问题一看便知。
+    window.__TAURI__.event.listen('probe-remote', async (e)=>{
+      const out = { origin: location.origin, probedAt: Date.now(), sources: null, cache: null };
+      if (e.payload === true){
+        out.sources = [];
+        for (const src of RemoteData.SOURCES){
+          const t0 = performance.now(), r = { kind: src.kind };
+          try{
+            const d = await RemoteData.fetchRemote({ sources: [src] });
+            Object.assign(r, { ok: true, rev: d.rev, civs: Object.keys(d.civs).length, maps: Object.keys(d.maps).length });
+          }catch(err){ Object.assign(r, { ok: false, error: String(err && err.message || err) }); }
+          r.ms = Math.round(performance.now() - t0);
+          out.sources.push(r);
+        }
+      }
+      try{
+        const c = JSON.parse(localStorage.getItem(RemoteData.CACHE_KEY) || 'null');
+        out.cache = c ? { savedAt: c.savedAt, rev: c.data && c.data.rev, civs: Object.keys((c.data && c.data.civs) || {}).length } : null;
+      }catch(err){ out.cache = { error: String(err) }; }
+      invoke('report_remote_data', { report: out });
     });
   }
 </script>
