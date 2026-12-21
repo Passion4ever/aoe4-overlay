@@ -755,6 +755,47 @@ class Pinger:
         return self.samples
 
 
+CDB_CANDIDATES = [
+    r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe",
+    r"C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe",
+]
+
+
+def webview_browser_pid(app_pid):
+    """程序名下的 WebView2 主进程（msedgewebview2.exe 里命令行不带 --type= 的那个）。"""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"Get-CimInstance Win32_Process -Filter \"ParentProcessId={app_pid}\" | "
+             "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=60).stdout.strip()
+        rows = json.loads(out) if out else []
+        rows = rows if isinstance(rows, list) else [rows]
+        for r in rows:
+            if "webview2" in (r.get("Name") or "").lower() and "--type=" not in (r.get("CommandLine") or ""):
+                return r["ProcessId"]
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def thread_stacks(pid, dest, name, timeout=240):
+    """用系统自带的调试器旁路附加（不打断进程），把各线程的调用栈写进文件。没有调试器就返回 None。"""
+    cdb = next((c for c in CDB_CANDIDATES if os.path.exists(c)), None)
+    if not cdb or not pid:
+        return None
+    target = Path(dest) / name
+    try:
+        done = subprocess.run(
+            [cdb, "-pv", "-p", str(pid), "-y", r"srv*C:\symcache*https://msdl.microsoft.com/download/symbols",
+             "-c", ".lines -d; ~0 kn 80; ~* k 14; qd"],
+            capture_output=True, text=True, timeout=timeout, errors="replace")
+        target.write_text(done.stdout + "\n--- stderr ---\n" + done.stderr, encoding="utf-8")
+    except subprocess.TimeoutExpired as e:
+        target.write_text(f"调试器 {timeout} 秒没有结束\n" + str(e.stdout or ""), encoding="utf-8")
+    return target.name
+
+
 @guarded
 def stress_once(report, s, app, dest, percent, external):
     """运行中把系统缩放改掉，然后马上向程序发请求，看它还响不响应。
@@ -784,37 +825,52 @@ def stress_once(report, s, app, dest, percent, external):
     if not ok:
         s["skipped"] = f"改缩放未生效：{why}"
         return None, None
+    changed_at = time.time()
     pinger = Pinger(win["hwnd"])
-    if not external:
+    time.sleep(3)
+    hung = not responsive(win["hwnd"])
+    s["facts"]["改缩放后 3 秒主线程是否无响应"] = hung
+    if hung:
+        # 卡住了：先取证（调用栈），再看它多久能自己恢复；这时不去发会被卡住的请求
+        s["facts"]["主线程调用栈"] = thread_stacks(app.proc.pid, dest, "stacks-app.txt") or "这台机器上没有调试器"
+        s["facts"]["WebView2 主进程调用栈"] = thread_stacks(webview_browser_pid(app.proc.pid), dest, "stacks-webview2.txt") or "未取到"
+        recovered = None
+        while time.time() - changed_at < 300:
+            if responsive(win["hwnd"]):
+                recovered = round(time.time() - changed_at, 1)
+                break
+            time.sleep(2)
+        s["facts"]["卡住后多久恢复（秒；null = 300 秒内没有恢复）"] = recovered
+    if not external and not hung:
         t0 = time.time()
         diag = app.dump(dest)
         s["facts"]["导出用时（秒）"] = round(time.time() - t0, 1)
-        C(s, "改缩放后立刻导出诊断信息成功", diag is not None, "" if diag else app.dump_error)
-        if diag is None:
-            time.sleep(10)
-            s["facts"]["10 秒后再导出一次"] = "成功" if app.dump(dest) else f"仍失败：{app.dump_error}"
-    # 再启动一次 exe：正常情况下它把请求转给正在运行的实例后立刻退出，设置窗口随即出现
-    second = subprocess.Popen([app.exe])
-    t0, shown = time.time(), None
-    while time.time() - t0 < 25:
-        sw = window_info(SETTINGS_TITLE)
-        if sw and sw["visible"]:
-            shown = round(time.time() - t0, 1)
-            break
-        time.sleep(0.5)
-    time.sleep(1.0)
-    exited = second.poll() is not None
+        report.check(s, "改缩放后立刻导出诊断信息成功", diag is not None, "" if diag else app.dump_error)
+    C = report.check
+    shown, exited = None, None
+    if not hung or s["facts"].get("卡住后多久恢复（秒；null = 300 秒内没有恢复）") is not None:
+        # 再启动一次 exe：正常情况下它把请求转给正在运行的实例后立刻退出，设置窗口随即出现
+        second = subprocess.Popen([app.exe])
+        t0 = time.time()
+        while time.time() - t0 < 25:
+            sw = window_info(SETTINGS_TITLE)
+            if sw and sw["visible"]:
+                shown = round(time.time() - t0, 1)
+                break
+            time.sleep(0.5)
+        time.sleep(1.0)
+        exited = second.poll() is not None
+        if not exited:
+            second.kill()
+        C(s, "再次启动 exe 后设置窗口出现（程序在响应外部请求）" + ("（恢复之后）" if hung else ""), shown is not None)
     s["facts"]["再次启动 exe 后设置窗口出现用时（秒）"] = shown
     s["facts"]["转交请求的第二个进程是否已退出"] = exited
-    C(s, "再次启动 exe 后设置窗口出现（程序在响应外部请求）", shown is not None)
     samples = pinger.stop()
     s["facts"]["这期间主线程响应情况（秒, 是否响应；只列变化点）"] = change_points(samples)
     C(s, "改缩放后程序主线程一直在处理消息（没有卡死）", bool(samples) and all(v for _, v in samples),
       f"探测 {len(samples)} 次，无响应 {sum(1 for _, v in samples if not v)} 次")
     C(s, "进程仍在运行", app.alive())
     grab().save(dest / "screen.png")
-    if not exited:
-        second.kill()
     sw = window_info(SETTINGS_TITLE)
     if sw:
         user32.PostMessageW(sw["hwnd"], WM_CLOSE, 0, 0)
@@ -822,22 +878,26 @@ def stress_once(report, s, app, dest, percent, external):
 
 
 def run_scale_stress(report, app, out, profile_id, rounds, external):
-    """专门重复「运行中改系统缩放」这一步，用来抓偶发的无响应。"""
-    if current_mode() != (1920, 1080) and (1920, 1080) in list_modes():
-        set_resolution(1920, 1080)  # 1024x768 下系统不允许 150%
+    """专门重复「运行中改系统缩放」这一步，用来抓偶发的无响应。
+
+    每轮开始前先把分辨率切走再切回来：目前抓到的几次无响应，都发生在改过分辨率之后的第一次缩放变化上。
+    """
     start_scale = primary_monitor()["scale_percent"]
+    modes = list_modes()
     for i in range(1, rounds + 1):
-        for percent in (150, 125):
-            if percent == start_scale:
-                continue
-            print(f"\n== 压力 · 第 {i} 轮 · 运行中把系统缩放改成 {percent}%", flush=True)
-            s = report.scenario(f"压力 · 第 {i} 轮 · 运行中改系统缩放 {start_scale}% → {percent}%")
-            app.launch(profile_id, "top-right")
-            stress_once(report, s, app, out / f"stress-{i}-{percent}", percent, external)
-            if s["skipped"]:
-                print("  跳过:", s["skipped"], flush=True)
-            app.kill()
-            set_scale(start_scale)
+        percent = 150
+        print(f"\n== 压力 · 第 {i} 轮 · 切一次分辨率后，运行中把系统缩放改成 {percent}%", flush=True)
+        s = report.scenario(f"压力 · 第 {i} 轮 · 切过分辨率后运行中改系统缩放 {start_scale}% → {percent}%")
+        if (1024, 768) in modes and (1920, 1080) in modes:
+            set_resolution(1024, 768)
+            set_resolution(1920, 1080)
+            s["facts"]["本轮开始前"] = "分辨率 1920x1080 → 1024x768 → 1920x1080"
+        app.launch(profile_id, "top-right")
+        stress_once(report, s, app, out / f"stress-{i}-{percent}", percent, external)
+        if s["skipped"]:
+            print("  跳过:", s["skipped"], flush=True)
+        app.kill()
+        set_scale(start_scale)
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
@@ -881,7 +941,7 @@ def main():
     ap.add_argument("--external-only", action="store_true",
                     help="只靠窗口矩形和截图判断横幅有没有画出来，不用程序的诊断导出（用来测没有这个功能的旧版本）")
     ap.add_argument("--scale-stress", type=int, default=0, metavar="N",
-                    help="只做一件事：把「运行中改系统缩放后程序是否还响应」重复 N 轮（每轮 150% 和 125% 各一次）")
+                    help="只做一件事：把「切一次分辨率 → 启动 → 运行中把系统缩放改成 150%」重复 N 轮，看程序是否还响应")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

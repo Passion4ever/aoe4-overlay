@@ -27,7 +27,7 @@ on:
         type: string
         default: ""
       stress:
-        description: 压力测试：把「运行中改系统缩放后程序是否还响应」重复这么多轮（0 = 不做），用来抓偶发问题
+        description: 压力测试：填轮数（0 = 不做）。只重复「切分辨率 → 启动 → 运行中改系统缩放」，不跑常规冒烟，用来抓偶发的无响应
         type: string
         default: "0"
 
@@ -74,7 +74,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
     steps:
@@ -89,6 +89,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check pillow
 
       - name: Run smoke test
+        if: ${{ inputs.stress == '0' }}
         shell: pwsh
         run: |
           $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
@@ -148,7 +149,7 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
     steps:
@@ -163,6 +164,7 @@ jobs:
         run: python -m pip install --disable-pip-version-check pillow
 
       - name: Run external-only checks
+        if: ${{ inputs.stress == '0' }}
         shell: pwsh
         run: |
           $exe = (Get-ChildItem app -Filter *.exe | Select-Object -First 1).FullName
