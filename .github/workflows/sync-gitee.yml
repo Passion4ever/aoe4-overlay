@@ -1,0 +1,71 @@
+name: Sync Gitee
+
+# 手动触发：把 GitHub 的 main 推到 Gitee 的 main，让 Gitee 上看到的代码和 README 是最新的。
+# （Gitee 仓库不会自己跟着 GitHub 更新；Release 的 exe、在线数据的 data 分支各有自己的流程，不靠这个。）
+#
+# 正常情况下 Gitee 的 main 落后于 GitHub，直接推送即可。
+# 如果两边历史对不上（比如 GitHub 这边改写过历史），默认拒绝，需要勾选 force 才会覆盖 Gitee 的 main。
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 两边历史对不上时，用 GitHub 的 main 覆盖 Gitee 的 main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitee
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Push main to Gitee
+        shell: bash
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          url="https://${GITHUB_REPOSITORY_OWNER}:${GITEE_TOKEN}@gitee.com/${GITHUB_REPOSITORY}.git"
+          git config credential.helper ""
+          new="$(git rev-parse HEAD)"
+          old="$(git ls-remote "$url" refs/heads/main | cut -f1)"
+          echo "GitHub main: ${new}"
+          echo "Gitee  main: ${old:-（不存在）}"
+
+          if [ "$old" = "$new" ]; then
+            echo "已经是最新，不用推送。"
+            exit 0
+          fi
+
+          if [ -z "$old" ]; then
+            git push "$url" "${new}:refs/heads/main"
+          else
+            git fetch -q "$url" refs/heads/main
+            if git merge-base --is-ancestor "$old" "$new"; then
+              git push "$url" "${new}:refs/heads/main"
+            elif [ "$FORCE" = "true" ]; then
+              echo "两边历史对不上，按要求覆盖 Gitee 的 main（仅当它仍是 ${old} 时）。"
+              git push --force-with-lease="refs/heads/main:${old}" "$url" "${new}:refs/heads/main"
+            else
+              echo "::error::Gitee 的 main 不是 GitHub main 的祖先，直接推送会被拒绝。确认要覆盖的话，重新运行并勾选 force。"
+              exit 1
+            fi
+          fi
+
+          got="$(git ls-remote "$url" refs/heads/main | cut -f1)"
+          if [ "$got" != "$new" ]; then
+            echo "::error::推送后 Gitee 的 main 是 ${got}，不是预期的 ${new}"
+            exit 1
+          fi
+          echo "✓ Gitee 的 main 已同步到 ${new}"
