@@ -11,7 +11,7 @@
 //
 // 中文名(cn) 和地图翻译(MAP_CN) 是翻译活，机器填不了，永远得人工。本脚本只把这一步缩到最小。
 
-import { readFile, writeFile, access, mkdir } from "node:fs/promises";
+import { readFile, writeFile, access, mkdir, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -32,8 +32,12 @@ async function exists(p) {
   try { await access(p); return true; } catch { return false; }
 }
 
+// 所有请求带超时：GitHub 偶尔会卡住不回，原生 fetch 默认要等几分钟才失败
+const TIMEOUT_MS = 20000;
+const get = (url, init = {}) => fetch(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+
 async function fetchText(url) {
-  const r = await fetch(url);
+  const r = await get(url);
   if (!r.ok) throw new Error(`${r.status} ${url}`);
   return r.text();
 }
@@ -41,7 +45,7 @@ async function fetchText(url) {
 // 列上游目录文件名；失败(限流/网络)返回 null，调用方自行降级
 async function listDir(path) {
   try {
-    const r = await fetch(API(path), { headers: { "User-Agent": "aoe4-overlay-sync" } });
+    const r = await get(API(path), { headers: { "User-Agent": "aoe4-overlay-sync" } });
     if (!r.ok) return null;
     const j = await r.json();
     if (!Array.isArray(j)) return null;
@@ -50,7 +54,7 @@ async function listDir(path) {
 }
 
 async function download(remotePath, destPath) {
-  const r = await fetch(RAW(remotePath));
+  const r = await get(RAW(remotePath));
   if (!r.ok) throw new Error(`下载失败 ${r.status}: ${remotePath}`);
   const buf = Buffer.from(await r.arrayBuffer());
   await writeFile(destPath, buf);
@@ -62,7 +66,8 @@ async function fetchUpstreamCivs() {
   const block = src.match(/CIVILIZATIONS[^=]*=\s*\{([\s\S]*?)\n\};/);
   if (!block) throw new Error("没在上游 query.ts 里找到 CIVILIZATIONS 表，上游结构可能变了");
   const civs = {};
-  // 形如:  abbasid_dynasty: { name: "...", color: "#5D6063", flag: FLAGS.abbasid },
+  // 形如:  abbasid_dynasty: { name: "...", color: "#5D6063", flag: FLAGS.abbasid_dynasty },
+  // （上游的 flag 名现在与文明 slug 一致，本地 flags 文件名和 data.js 的 flag 字段也跟着用 slug）
   const re = /(\w+):\s*\{[^}]*?color:\s*"(#[0-9A-Fa-f]+)"[^}]*?flag:\s*FLAGS\.(\w+)/g;
   let m;
   while ((m = re.exec(block[1]))) civs[m[1]] = { color: m[2], flag: m[3] };
@@ -81,11 +86,20 @@ async function readLocalData() {
 async function syncImages(label, dirPath, localExt, remoteDir, fallbackNames) {
   if (!DRY) await mkdir(dirPath, { recursive: true });
   let names = await listDir(remoteDir);
+  const listed = !!names;
   if (!names) {
     log(`  ⚠ 无法列出上游 ${label} 目录(可能 GitHub API 限流)，降级为只补已知缺失项`);
     names = fallbackNames;
   }
   names = names.filter((n) => n.endsWith(localExt));
+  // 本地有、上游没有：多半是上游改了文件名（2026-10 上游把 flags 统一改成文明 slug 就是这种情况）。
+  // 只报告不删，避免误删你自己加的图；拿到完整上游列表时才判断，降级模式下不报。
+  if (listed) {
+    const local = (await readdir(dirPath).catch(() => [])).filter((n) => n.endsWith(localExt));
+    const extra = local.filter((n) => !names.includes(n));
+    if (extra.length)
+      log(`  ⚠ ${label} 本地有、上游没有（上游可能改名了，请核对）: ${extra.join(", ")}`);
+  }
   let missing = 0;
   for (const name of names) {
     const dest = join(dirPath, name);
